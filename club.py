@@ -1878,7 +1878,7 @@ def pair_line(pair, e_name: str = None, h_name: str = None) -> str:
 def start_meteora_paper() -> None:
     header("Старт · Meteora LP (Solana) · бумажный тест")
     console.print("  Симуляция на живых ценах и комиссиях Meteora — [bold]без реальных денег и без ключей[/bold].")
-    console.print("  Консервативные пулы: SOL-USDC, WBTC-SOL, JLP-SOL.\n")
+    console.print(f"  Текущие настройки: [bold]{meteora_ctl.settings_short_summary()}[/bold]\n")
     console.print(f"  [dim]{meteora_ctl.short_deposit_hint()}[/dim]\n")
     raw = ask("  Виртуальная сумма в USD (например 100) [100]: ").strip() or "100"
     try:
@@ -1916,7 +1916,7 @@ def start_meteora_live() -> None:
                          else "Не заполнены: " + ", ".join(k for k, (_, ok) in kstate.items() if not ok)))
         console.print(f"   {'[green]✔[/green]' if deps_ok else '[red]✘[/red]'} "
                       + ("Модуль Meteora готов" if deps_ok else deps_msg))
-        console.print("   [green]✔[/green] Только консервативные пулы: SOL-USDC, WBTC-SOL, JLP-SOL")
+        console.print(f"   [green]✔[/green] Настройки: {meteora_ctl.settings_short_summary()}")
         console.print("   [green]✔[/green] Защита: бот НЕ умеет выводить деньги и НЕ делает обмены (свапы)\n")
 
         if not deps_ok:
@@ -2800,6 +2800,8 @@ def action_settings() -> None:
                 ("7", "Ключи бирж (.env)"),
                 ("8", "Telegram — уведомления и /menu"),
                 ("9", "Дополнительно — плечо, разведение, спред, комиссии"),
+                ("10", f"Meteora LP (Solana) — пулы и Умный перелив "
+                       f"({len(meteora_ctl.load_settings()['enabled_pools'])} пул.)"),
             ]
             console.print("\n  [bold]Общие для всех пар[/bold]")
             choice = menu(common)
@@ -2808,7 +2810,8 @@ def action_settings() -> None:
                        "3": limits_menu, "4": strategy_menu,
                        "5": loss_menu, "6": quiet_hours_menu,
                        "7": keys_menu, "8": telegram_menu,
-                       "9": advanced_menu}
+                       "9": advanced_menu,
+                       "10": meteora_settings_menu}
             try:
                 if choice == "0":
                     break
@@ -4396,6 +4399,86 @@ def previous_session_ok() -> bool:
         return False
     journal.clear_marker(path)
     return True
+
+
+def meteora_pools_menu() -> None:
+    """Выбор консервативных пулов галочками (минимум 1)."""
+    while True:
+        cfg = meteora_ctl.load_settings()
+        enabled = set(cfg["enabled_pools"])
+        header("Настройки · Meteora LP · Пулы")
+        console.print("  Отметьте галочками, в каких консервативных пулах разрешено работать боту.")
+        console.print("  [dim]Нажмите номер пула, чтобы включить или выключить его. "
+                      "Минимум 1 пул должен оставаться включённым.[/dim]\n")
+        for idx, (pair, desc) in enumerate(meteora_ctl.CONSERVATIVE_POOL_CATALOG, 1):
+            mark = "[green][x][/green]" if pair in enabled else "[dim][ ][/dim]"
+            console.print(f"  {idx}  {mark} {desc}")
+        console.print("\n  0  Назад\n", markup=False)
+        a = ask()
+        if a == "0":
+            return
+        if a.isdigit() and 1 <= int(a) <= len(meteora_ctl.CONSERVATIVE_POOL_CATALOG):
+            pair = meteora_ctl.CONSERVATIVE_POOL_CATALOG[int(a) - 1][0]
+            ok, msg = meteora_ctl.toggle_pool(pair)
+            flash(f"[green]✔ {msg}[/green]" if ok else f"[yellow]! {msg}[/yellow]")
+
+
+def meteora_settings_menu() -> None:
+    """Настройки Meteora LP (Solana): выбор пулов и Умный перелив."""
+    while True:
+        cfg = meteora_ctl.load_settings()
+        mode_lbl = (
+            "Умный перелив в лучший (по умолчанию)"
+            if cfg["allocation_mode"] == "smart_rotation"
+            else "Держать параллельно"
+        )
+        header("Настройки · Meteora LP (Solana)")
+        console.print(f"  Выбранные пулы: [bold]{', '.join(cfg['enabled_pools'])}[/bold]")
+        console.print(f"  Режим:          [bold]{mode_lbl}[/bold]")
+        console.print(f"  Порог сна пула: [bold]{cfg['min_fee_tvl_24h_pct']:.2f}%/день[/bold]\n")
+        console.print("  [dim]Изменения сохраняются в logs/meteora_settings.json и "
+                      "подхватываются ботом автоматически.[/dim]\n")
+        choice = menu([
+            ("1", f"Пулы (галочки) — выбрано {len(cfg['enabled_pools'])} из "
+                  f"{len(meteora_ctl.ALL_CONSERVATIVE_PAIRS)}"),
+            ("2", f"Режим распределения — сейчас: {mode_lbl}"),
+            ("3", f"Порог «спящего» пула — сейчас: {cfg['min_fee_tvl_24h_pct']:.2f}%/день"),
+        ])
+        if choice == "0":
+            return
+        if choice == "1":
+            meteora_pools_menu()
+        elif choice == "2":
+            header("Настройки · Meteora LP · Режим распределения")
+            console.print("  [bold]1  Умный перелив в лучший (рекомендуется)[/bold]\n"
+                          "     Бот держит деньги в самом доходном из выбранных пулов.\n"
+                          "     При ребалансе или раз в сутки (если другой выбранный пул даёт\n"
+                          "     в 2+ раза больше) — сам переливает туда без свапов.\n")
+            console.print("  [bold]2  Держать параллельно[/bold]\n"
+                          "     Бот делит капитал между выбранными пулами (до 1–3 сразу),\n"
+                          "     но пропускает «спящие» пулы ниже порога доходности.\n")
+            console.print("  0  Назад\n", markup=False)
+            m = ask()
+            if m == "1":
+                _, msg = meteora_ctl.set_allocation_mode("smart_rotation")
+                flash(f"[green]✔ {msg}[/green]")
+            elif m == "2":
+                _, msg = meteora_ctl.set_allocation_mode("parallel")
+                flash(f"[green]✔ {msg}[/green]")
+        elif choice == "3":
+            header("Настройки · Meteora LP · Порог «спящего» пула")
+            console.print("  Если у пула суточная доходность Fee/TVL ниже этого порога,\n"
+                          "  бот не будет открывать в нём дополнительную позицию.\n")
+            c = menu([
+                ("1", "0.10%/день — мягкий (заходит почти во все выбранные)"),
+                ("2", "0.25%/день — баланс (по умолчанию)"),
+                ("3", "0.40%/день — строгий (только самые активные пулы)"),
+                ("4", "0.60%/день — очень строгий"),
+            ])
+            vals = {"1": 0.10, "2": 0.25, "3": 0.40, "4": 0.60}
+            if c in vals:
+                _, msg = meteora_ctl.set_min_fee_tvl(vals[c])
+                flash(f"[green]✔ {msg}[/green]")
 
 
 def keys_menu() -> None:

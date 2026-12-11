@@ -43,7 +43,7 @@ SNAPSHOTS_HEADER = [
     "positions_count", "sol_balance", "usdc_balance",
 ]
 
-# Только 3 супер-консервативные пары (единый белый список с боевым ботом)
+# 5 супер-консервативных пар (единый белый список с боевым ботом)
 CONSERVATIVE_POOLS = [
     {
         "address": "BGm1tav58oGcsQJehL9WXBFXF7D27vZsKefj4xJKD5Y",
@@ -51,6 +51,13 @@ CONSERVATIVE_POOLS = [
         "label": "SOL-USDC (binStep=10, 0.1% fee)",
         "quote": "USDC",
         "range_pct": 0.035,
+    },
+    {
+        "address": "7ubS3GccjhQY99AYNKXjNJqnXjaokEdfdV915xnCb96r",
+        "pair": "cbBTC-USDC",
+        "label": "cbBTC-USDC (binStep=4, 0.04% fee)",
+        "quote": "USDC",
+        "range_pct": 0.025,
     },
     {
         "address": "4kdxjt8pKEW4qV4ji4HANixwswDJw3Egn8L4x2BEWQqT",
@@ -65,6 +72,13 @@ CONSERVATIVE_POOLS = [
         "label": "JLP-SOL (binStep=50, 0.1% fee)",
         "quote": "SOL",
         "range_pct": 0.045,
+    },
+    {
+        "address": "C8Gr6AUuq9hEdSYJzoEpNcdjpojPZwqG5MtQbeouNNwg",
+        "pair": "JUP-SOL",
+        "label": "JUP-SOL (binStep=80, 0.15% fee)",
+        "quote": "SOL",
+        "range_pct": 0.055,
     },
 ]
 
@@ -201,11 +215,39 @@ def load_paper_state() -> Optional[dict]:
         return None
 
 
+def _load_user_settings() -> dict:
+    try:
+        from meteora_lp import controller as mc
+        return mc.load_settings()
+    except Exception:
+        return {
+            "enabled_pools": [p["pair"] for p in CONSERVATIVE_POOLS],
+            "allocation_mode": "smart_rotation",
+            "min_fee_tvl_24h_pct": 0.25,
+            "rotation_ratio": 2.0,
+            "rotation_cooldown_hours": 24,
+        }
+
+
 def init_paper_state(deposit_usd: float, market: Dict[str, dict]) -> dict:
+    settings = _load_user_settings()
+    enabled = set(settings.get("enabled_pools") or [p["pair"] for p in CONSERVATIVE_POOLS])
+    pool_candidates = [p for p in CONSERVATIVE_POOLS if p["pair"] in enabled] or list(CONSERVATIVE_POOLS)
+
+    # Сортируем кандидатов по реальной доходности 24h Fee/TVL (лучшие первыми)
+    def _fee_rate(cfg: dict) -> float:
+        d = market.get(cfg["address"]) or {}
+        return float((d.get("fee_tvl_ratio") or {}).get("24h") or 0.0)
+
+    pool_candidates.sort(key=_fee_rate, reverse=True)
+
     sol_data = market.get(CONSERVATIVE_POOLS[0]["address"]) or {}
     sol_price = float(sol_data.get("current_price") or 100.0)
-    n_pools = recommended_pools_count(deposit_usd)
-    chosen = CONSERVATIVE_POOLS[:n_pools]
+    by_cap = recommended_pools_count(deposit_usd)
+    mode = settings.get("allocation_mode", "smart_rotation")
+    mode_cap = (2 if deposit_usd >= 300 else 1) if mode == "smart_rotation" else by_cap
+    n_pools = max(1, min(len(pool_candidates), by_cap, mode_cap))
+    chosen = pool_candidates[:n_pools]
     per_pool = deposit_usd / len(chosen)
     now = time.time()
 

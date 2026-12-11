@@ -14,15 +14,17 @@ import {
   BotState,
   LivePositionSnapshot,
   PoolMeta,
+  UserMeteoraSettings,
   getWalletBalances,
   loadConfig,
   loadState,
+  loadUserSettings,
   parseKeypair,
   recommendedMaxPools,
   saveState,
 } from "./config";
 import { appendEvent, appendSnapshot } from "./journal";
-import { pickBestWhitelistedPool } from "./pool-selector";
+import { findBetterRotationTarget, pickBestWhitelistedPool } from "./pool-selector";
 import { sendTelegram } from "./telegram";
 
 const PRIORITY_MICROLAMPORTS = 50_000;
@@ -37,6 +39,8 @@ interface ActivePoolEntry {
   userPositions: any[];
   lpUsd: number;
   unclaimedUsd: number;
+  xUsd: number;
+  yUsd: number;
   inRange: boolean;
   binRangeTxt: string;
 }
@@ -145,11 +149,15 @@ async function findAllActivePositions(
 
       let lpUsd = 0;
       let unclaimedUsd = 0;
+      let xUsd = 0;
+      let yUsd = 0;
       for (const pos of userPositions) {
         const d = pos.positionData;
-        lpUsd +=
-          (Number(d.totalXAmount) / 10 ** meta.xDecimals) * xUsdPrice +
-          (Number(d.totalYAmount) / 10 ** meta.yDecimals) * yUsdPrice;
+        const px = (Number(d.totalXAmount) / 10 ** meta.xDecimals) * xUsdPrice;
+        const py = (Number(d.totalYAmount) / 10 ** meta.yDecimals) * yUsdPrice;
+        xUsd += px;
+        yUsd += py;
+        lpUsd += px + py;
         unclaimedUsd +=
           (Number(d.feeX) / 10 ** meta.xDecimals) * xUsdPrice +
           (Number(d.feeY) / 10 ** meta.yDecimals) * yUsdPrice;
@@ -166,6 +174,8 @@ async function findAllActivePositions(
         userPositions,
         lpUsd,
         unclaimedUsd,
+        xUsd,
+        yUsd,
         inRange,
         binRangeTxt: `[${first.lowerBinId}..${first.upperBinId}]`,
       });
@@ -180,6 +190,7 @@ async function openBestPosition(
   connection: Connection,
   user: Keypair,
   cfg: BotConfig,
+  settings: UserMeteoraSettings,
   solPrice: number,
   state: BotState,
   excludePools: Set<string>,
@@ -237,7 +248,7 @@ async function openBestPosition(
     return false;
   }
 
-  const picked = await pickBestWhitelistedPool(connection, cfg, assetMode, excludePools);
+  const picked = await pickBestWhitelistedPool(connection, cfg, settings, assetMode, excludePools);
   if (!picked) {
     log(`Нет свободного консервативного пула для режима ${assetMode}.`);
     return false;
@@ -441,6 +452,7 @@ async function closePoolPositions(
 }
 
 async function tick(connection: Connection, user: Keypair, cfg: BotConfig, state: BotState) {
+  const settings = loadUserSettings();
   const solPrice = await fetchSolPriceUsd(connection);
   const balances = await getWalletBalances(connection, user.publicKey);
   const activeEntries = await findAllActivePositions(
@@ -478,7 +490,14 @@ async function tick(connection: Connection, user: Keypair, cfg: BotConfig, state
       ? ((totalEquityUsd - state.dayStartEquityUsd) / state.dayStartEquityUsd) * 100
       : 0;
 
-  const maxPoolsTarget = cfg.maxPoolsOverride ?? recommendedMaxPools(totalEquityUsd);
+  const byCapital = cfg.maxPoolsOverride ?? recommendedMaxPools(totalEquityUsd);
+  const modeCap =
+    settings.allocation_mode === "smart_rotation"
+      ? totalEquityUsd >= 300
+        ? 2
+        : 1
+      : byCapital;
+  const maxPoolsTarget = Math.max(1, Math.min(settings.enabled_pools.length, byCapital, modeCap));
 
   const posSnapshots: LivePositionSnapshot[] = activeEntries.map((e) => {
     const tr = state.pools[e.poolAddressStr];
@@ -586,7 +605,80 @@ async function tick(connection: Connection, user: Keypair, cfg: BotConfig, state
   // 1) Open new positions if below target pool count and enough free capital
   if (activeEntries.length < maxPoolsTarget && !state.stopLossTriggered) {
     const remainingSlots = maxPoolsTarget - activeEntries.length;
-    await openBestPosition(connection, user, cfg, solPrice, state, openPoolAddrs, remainingSlots);
+    await openBestPosition(
+      connection,
+      user,
+      cfg,
+      settings,
+      solPrice,
+      state,
+      openPoolAddrs,
+      remainingSlots
+    );
+  }
+
+  // 1b) Smart Rotation: once per cooldown (default 24h), check if another enabled pool
+  // yields >= 2x more and can be entered WITHOUT ANY SWAP using the dominant asset.
+  const hoursSinceRotation = (Date.now() - (state.lastRotationAt || 0)) / 3600000;
+  if (
+    settings.allocation_mode === "smart_rotation" &&
+    activeEntries.length > 0 &&
+    !state.stopLossTriggered &&
+    hoursSinceRotation >= settings.rotation_cooldown_hours
+  ) {
+    for (const entry of activeEntries) {
+      const domSymbol = entry.yUsd >= entry.xUsd ? entry.meta.ySymbol : entry.meta.xSymbol;
+      const domAsset: "SOL" | "USDC" | "OTHER" =
+        domSymbol === "SOL" ? "SOL" : domSymbol === "USDC" ? "USDC" : "OTHER";
+      const target = await findBetterRotationTarget(
+        entry.poolAddressStr,
+        settings,
+        openPoolAddrs,
+        domAsset
+      );
+      if (!target) continue;
+
+      log(
+        `[УМНЫЙ ПЕРЕЛИВ] ${entry.meta.pairKey} (${target.currentFeePct.toFixed(
+          2
+        )}%/д) -> ${target.targetMeta.pairKey} (${target.targetFeePct.toFixed(
+          2
+        )}%/д, без свапов). Переношу позицию...`
+      );
+      const closed = await closePoolPositions(
+        connection,
+        user,
+        entry,
+        cfg,
+        state,
+        `Умный перелив в ${target.targetMeta.pairKey}`
+      );
+      if (closed && !cfg.dryRun) {
+        state.rotationsCount = (state.rotationsCount || 0) + 1;
+        state.lastRotationAt = Date.now();
+        saveState(state);
+        appendEvent({
+          mode: "live",
+          event: "ROTATE",
+          pool: `${entry.meta.pairKey}->${target.targetMeta.pairKey}`,
+          amountUsd: entry.lpUsd,
+          feesUsd: entry.unclaimedUsd,
+          gasSol: EST_TX_GAS_SOL,
+          note: `${target.currentFeePct.toFixed(2)}%/д -> ${target.targetFeePct.toFixed(2)}%/д`,
+        });
+        await sendTelegram(
+          cfg,
+          `🔄 <b>Умный перелив (без свапов)</b>\n` +
+            `${entry.meta.pairKey} (${target.currentFeePct.toFixed(2)}%/д) → ` +
+            `<b>${target.targetMeta.pairKey}</b> (${target.targetFeePct.toFixed(2)}%/д)`
+        );
+        const otherOpen = new Set(openPoolAddrs);
+        otherOpen.delete(entry.poolAddressStr);
+        await new Promise((r) => setTimeout(r, 4000));
+        await openBestPosition(connection, user, cfg, settings, solPrice, state, otherOpen, 1);
+      }
+      break;
+    }
   }
 
   // 2) Maintain each active position (claim fees, monitor range, rebalance if needed)
@@ -678,7 +770,7 @@ async function tick(connection: Connection, user: Keypair, cfg: BotConfig, state
         const otherOpen = new Set(openPoolAddrs);
         otherOpen.delete(entry.poolAddressStr);
         await new Promise((r) => setTimeout(r, 4000));
-        await openBestPosition(connection, user, cfg, solPrice, state, otherOpen, 1);
+        await openBestPosition(connection, user, cfg, settings, solPrice, state, otherOpen, 1);
       }
     }
   }

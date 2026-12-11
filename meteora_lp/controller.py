@@ -23,8 +23,105 @@ LIVE_STATE_PATH = os.path.join(LOG_DIR, "meteora_live_state.json")
 PAPER_STATE_PATH = os.path.join(LOG_DIR, "meteora_paper_state.json")
 METEORA_LOG = os.path.join(LOG_DIR, "meteora.log")
 AUTORUN_PATH = os.path.join(LOG_DIR, ".meteora_autorun.json")
+SETTINGS_PATH = os.path.join(LOG_DIR, "meteora_settings.json")
 EVENTS_CSV = os.path.join(LOG_DIR, "meteora_events.csv")
 SNAPSHOTS_CSV = os.path.join(LOG_DIR, "meteora_snapshots.csv")
+
+CONSERVATIVE_POOL_CATALOG = [
+    ("SOL-USDC", "SOL-USDC (binStep=10, 0.1% fee) — базовый пул Solana/доллар"),
+    ("cbBTC-USDC", "cbBTC-USDC (binStep=4, 0.04% fee) — биткоин Coinbase к USDC"),
+    ("WBTC-SOL", "WBTC-SOL (binStep=5, 0.03% fee) — биткоин к SOL"),
+    ("JLP-SOL", "JLP-SOL (binStep=50, 0.1% fee) — индекс ликвидности Jupiter к SOL"),
+    ("JUP-SOL", "JUP-SOL (binStep=80, 0.15% fee) — токен Jupiter к SOL"),
+]
+ALL_CONSERVATIVE_PAIRS = [p[0] for p in CONSERVATIVE_POOL_CATALOG]
+
+DEFAULT_SETTINGS = {
+    "enabled_pools": list(ALL_CONSERVATIVE_PAIRS),
+    "allocation_mode": "smart_rotation",
+    "min_fee_tvl_24h_pct": 0.25,
+    "rotation_ratio": 2.0,
+    "rotation_cooldown_hours": 24,
+}
+
+
+def load_settings() -> Dict[str, Any]:
+    """Читает пользовательские настройки пулов и Умного перелива."""
+    try:
+        with open(SETTINGS_PATH, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except Exception:
+        return dict(DEFAULT_SETTINGS, enabled_pools=list(ALL_CONSERVATIVE_PAIRS))
+
+    picked = [
+        p for p in (raw.get("enabled_pools") or [])
+        if p in ALL_CONSERVATIVE_PAIRS
+    ]
+    mode = "parallel" if raw.get("allocation_mode") == "parallel" else "smart_rotation"
+    return {
+        "enabled_pools": picked or list(ALL_CONSERVATIVE_PAIRS),
+        "allocation_mode": mode,
+        "min_fee_tvl_24h_pct": max(0.03, float(raw.get("min_fee_tvl_24h_pct", 0.25))),
+        "rotation_ratio": max(1.3, float(raw.get("rotation_ratio", 2.0))),
+        "rotation_cooldown_hours": max(6, int(raw.get("rotation_cooldown_hours", 24))),
+    }
+
+
+def save_settings(cfg: Dict[str, Any]) -> None:
+    os.makedirs(LOG_DIR, exist_ok=True)
+    tmp = SETTINGS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, SETTINGS_PATH)
+
+
+def toggle_pool(pair: str) -> Tuple[bool, str]:
+    """Включает или выключает конкретный консервативный пул (минимум 1 должен остаться)."""
+    if pair not in ALL_CONSERVATIVE_PAIRS:
+        return False, f"Пул {pair} не входит в консервативный белый список."
+    cfg = load_settings()
+    enabled = list(cfg["enabled_pools"])
+    if pair in enabled:
+        if len(enabled) <= 1:
+            return False, "Нельзя выключить последний пул — должен остаться хотя бы один."
+        enabled.remove(pair)
+        msg = f"Пул {pair} выключен."
+    else:
+        enabled.append(pair)
+        # Сохраняем канонический порядок
+        enabled = [p for p in ALL_CONSERVATIVE_PAIRS if p in enabled]
+        msg = f"Пул {pair} включён."
+    cfg["enabled_pools"] = enabled
+    save_settings(cfg)
+    return True, msg
+
+
+def set_allocation_mode(mode: str) -> Tuple[bool, str]:
+    if mode not in ("smart_rotation", "parallel"):
+        return False, "Неизвестный режим распределения."
+    cfg = load_settings()
+    cfg["allocation_mode"] = mode
+    save_settings(cfg)
+    lbl = "Умный перелив в лучший" if mode == "smart_rotation" else "Держать параллельно"
+    return True, f"Режим Meteora LP: {lbl}."
+
+
+def set_min_fee_tvl(pct: float) -> Tuple[bool, str]:
+    pct = max(0.03, min(5.0, float(pct)))
+    cfg = load_settings()
+    cfg["min_fee_tvl_24h_pct"] = round(pct, 2)
+    save_settings(cfg)
+    return True, f"Порог «спящего» пула: {pct:.2f}%/день."
+
+
+def settings_short_summary() -> str:
+    cfg = load_settings()
+    pools = ", ".join(cfg["enabled_pools"])
+    mode_lbl = (
+        "Умный перелив" if cfg["allocation_mode"] == "smart_rotation"
+        else "Параллельно"
+    )
+    return f"{mode_lbl} · пулы ({len(cfg['enabled_pools'])}): {pools}"
 
 BASE58_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]+$")
 
@@ -55,12 +152,12 @@ def deposit_tier_info(amount_usd: float) -> Tuple[int, str]:
     if amount_usd < 15:
         return 0, "Меньше $15 — слишком мало для входа (комиссии и залог съедят доход)."
     if amount_usd < 50:
-        return 1, "1 консервативный пул (SOL-USDC). Минимальный тест."
+        return 1, "1 консервативный пул из выбранных. Минимальный тест."
     if amount_usd < 90:
-        return 1, "1 консервативный пул (SOL-USDC). Хорошо для старта и проверки."
+        return 1, "1 консервативный пул из выбранных. Хорошо для старта и проверки."
     if amount_usd < 300:
-        return 2, "До 2 консервативных пулов (SOL-USDC + WBTC-SOL или JLP-SOL)."
-    return 3, "До 3 консервативных пулов (SOL-USDC, WBTC-SOL, JLP-SOL) — лучшая диверсификация."
+        return 2, "До 2 консервативных пулов из выбранных (или 1 лучший в режиме Умного перелива)."
+    return 3, "До 3 консервативных пулов из выбранных — лучшая диверсификация."
 
 
 def short_deposit_hint() -> str:
@@ -68,7 +165,7 @@ def short_deposit_hint() -> str:
     return (
         "Ориентиры по сумме (верхнего предела нет):\n"
         "  • Минимум: от $15 (разумный тест — от $50 на 1 пул, комфортно — от $200+).\n"
-        "  • Автовыбор пулов: до $90 → 1 пул | $90–$300 → до 2 пулов | $300+ → до 3 пулов.\n"
+        "  • Выбранные пулы и «Умный перелив» настраиваются в Настройки → Meteora LP.\n"
         "  • Для реальной торговли держите запас ≥ 0.12 SOL на возвратный залог (~0.058 SOL/пул) и газ."
     )
 

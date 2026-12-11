@@ -25,7 +25,7 @@ export interface PoolMeta {
 
 /**
  * STRICT CONSERVATIVE WHITELIST ONLY.
- * Only 3 established blue-chip pairs on Solana Meteora DLMM (strictly 1 position per pair).
+ * 5 established blue-chip pairs on Solana Meteora DLMM (strictly 1 position per pair).
  * Bot CANNOT interact with any pool outside this hardcoded list.
  */
 export const ALLOWED_POOLS: Record<string, PoolMeta> = {
@@ -47,6 +47,15 @@ export const ALLOWED_POOLS: Record<string, PoolMeta> = {
     yDecimals: 6,
     binStep: 20,
   },
+  "7ubS3GccjhQY99AYNKXjNJqnXjaokEdfdV915xnCb96r": {
+    label: "cbBTC-USDC (binStep=4, 0.04% fee)",
+    pairKey: "cbBTC-USDC",
+    xSymbol: "cbBTC",
+    ySymbol: "USDC",
+    xDecimals: 8,
+    yDecimals: 6,
+    binStep: 4,
+  },
   "4kdxjt8pKEW4qV4ji4HANixwswDJw3Egn8L4x2BEWQqT": {
     label: "WBTC-SOL (binStep=5, 0.03% fee)",
     pairKey: "WBTC-SOL",
@@ -65,7 +74,64 @@ export const ALLOWED_POOLS: Record<string, PoolMeta> = {
     yDecimals: 9,
     binStep: 50,
   },
+  C8Gr6AUuq9hEdSYJzoEpNcdjpojPZwqG5MtQbeouNNwg: {
+    label: "JUP-SOL (binStep=80, 0.15% fee)",
+    pairKey: "JUP-SOL",
+    xSymbol: "JUP",
+    ySymbol: "SOL",
+    xDecimals: 6,
+    yDecimals: 9,
+    binStep: 80,
+  },
 };
+
+export const ALL_CONSERVATIVE_PAIRS = [
+  "SOL-USDC",
+  "cbBTC-USDC",
+  "WBTC-SOL",
+  "JLP-SOL",
+  "JUP-SOL",
+] as const;
+
+export type AllocationMode = "smart_rotation" | "parallel";
+
+export interface UserMeteoraSettings {
+  enabled_pools: string[];
+  allocation_mode: AllocationMode;
+  min_fee_tvl_24h_pct: number;
+  rotation_ratio: number;
+  rotation_cooldown_hours: number;
+}
+
+const SETTINGS_PATH = path.join(LOG_DIR, "meteora_settings.json");
+
+export function loadUserSettings(): UserMeteoraSettings {
+  const defaults: UserMeteoraSettings = {
+    enabled_pools: [...ALL_CONSERVATIVE_PAIRS],
+    allocation_mode: "smart_rotation",
+    min_fee_tvl_24h_pct: 0.25,
+    rotation_ratio: 2.0,
+    rotation_cooldown_hours: 24,
+  };
+  try {
+    const raw = JSON.parse(fs.readFileSync(SETTINGS_PATH, "utf-8"));
+    const allowedSet = new Set<string>(ALL_CONSERVATIVE_PAIRS);
+    const picked = Array.isArray(raw.enabled_pools)
+      ? raw.enabled_pools.filter((p: any) => typeof p === "string" && allowedSet.has(p))
+      : defaults.enabled_pools;
+    const mode: AllocationMode =
+      raw.allocation_mode === "parallel" ? "parallel" : "smart_rotation";
+    return {
+      enabled_pools: picked.length > 0 ? picked : [...ALL_CONSERVATIVE_PAIRS],
+      allocation_mode: mode,
+      min_fee_tvl_24h_pct: Math.max(0.03, Number(raw.min_fee_tvl_24h_pct ?? 0.25)),
+      rotation_ratio: Math.max(1.3, Number(raw.rotation_ratio ?? 2.0)),
+      rotation_cooldown_hours: Math.max(6, Number(raw.rotation_cooldown_hours ?? 24)),
+    };
+  } catch {
+    return defaults;
+  }
+}
 
 export interface BotConfig {
   privateKey: string;
@@ -120,7 +186,7 @@ export function loadConfig(): BotConfig {
   const maxPoolsEnv = process.env.METEORA_MAX_POOLS;
   const maxPoolsOverride =
     maxPoolsEnv && Number(maxPoolsEnv) >= 1
-      ? Math.min(3, Math.max(1, Math.floor(Number(maxPoolsEnv))))
+      ? Math.min(5, Math.max(1, Math.floor(Number(maxPoolsEnv))))
       : null;
 
   return {
@@ -200,6 +266,8 @@ export interface BotState {
   totalFeesClaimedUsd: number;
   totalGasSol: number;
   rebalancesCount: number;
+  rotationsCount: number;
+  lastRotationAt: number;
   maxPoolsTarget: number;
   stopLossTriggered: boolean;
   dayAnchorUtc: string;
@@ -233,6 +301,8 @@ export function loadState(): BotState {
       totalFeesClaimedUsd: Number(raw.totalFeesClaimedUsd || 0),
       totalGasSol: Number(raw.totalGasSol || 0),
       rebalancesCount: Number(raw.rebalancesCount || 0),
+      rotationsCount: Number(raw.rotationsCount || 0),
+      lastRotationAt: Number(raw.lastRotationAt || 0),
       maxPoolsTarget: Number(raw.maxPoolsTarget || 1),
       stopLossTriggered: Boolean(raw.stopLossTriggered),
       dayAnchorUtc: raw.dayAnchorUtc || "",
@@ -261,6 +331,8 @@ export function loadState(): BotState {
       totalFeesClaimedUsd: 0,
       totalGasSol: 0,
       rebalancesCount: 0,
+      rotationsCount: 0,
+      lastRotationAt: 0,
       maxPoolsTarget: 1,
       stopLossTriggered: false,
       dayAnchorUtc: "",

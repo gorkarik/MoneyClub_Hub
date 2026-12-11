@@ -945,7 +945,7 @@ class Control:
         if note:
             lines += [e(note), ""]
         lines.append("🌊 <b>Meteora DLMM LP · Solana</b>")
-        lines.append("Консервативные пулы: SOL-USDC, WBTC-SOL, JLP-SOL")
+        lines.append(e(meteora_ctl.settings_short_summary()))
         if info["running"]:
             mode_s = ("🟢 <b>LIVE (реальные средства)</b>" if info["mode"] == "live"
                       else f"🧪 <b>Бумажный тест</b> (${float(st.get('initialDepositUsd') or 0):,.0f})")
@@ -993,10 +993,56 @@ class Control:
             ]
 
         rows = top + [
+            [("⚙️ Пулы и перелив", "met:cfg")],
             [("📄 Отчёт", "met:report"), ("📥 Скачать CSV", "met:csv")],
             [("❓ Памятка", "met:help"), MENU_BTN],
         ]
         self.api.send("\n".join(lines), rows, html_text=True)
+
+    def meteora_config_screen(self, note: str = "") -> None:
+        cfg = meteora_ctl.load_settings()
+        enabled = set(cfg["enabled_pools"])
+        mode = cfg["allocation_mode"]
+        min_f = cfg["min_fee_tvl_24h_pct"]
+        mode_lbl = (
+            "🔄 Умный перелив в лучший" if mode == "smart_rotation"
+            else "📊 Держать параллельно"
+        )
+        lines = []
+        if note:
+            lines += [note, ""]
+        lines.extend([
+            "⚙️ Настройки Meteora LP (Solana)",
+            "",
+            "Нажимайте на пулы ниже, чтобы включать или выключать их (галочки):",
+            f"Режим: {mode_lbl}",
+            f"Порог «спящего» пула: {min_f:.2f}%/день",
+            "",
+            "Изменения сохраняются сразу и подхватываются ботом автоматически.",
+        ])
+        pool_btns = []
+        row = []
+        for pair in meteora_ctl.ALL_CONSERVATIVE_PAIRS:
+            mark = "✅ " if pair in enabled else "⬜ "
+            row.append((mark + pair, f"met:tog:{pair}"))
+            if len(row) == 2:
+                pool_btns.append(row)
+                row = []
+        if row:
+            pool_btns.append(row)
+
+        mode_row = [
+            (("● " if mode == "smart_rotation" else "") + "🔄 Умный перелив",
+             "met:mode:smart_rotation"),
+            (("● " if mode == "parallel" else "") + "📊 Параллельно",
+             "met:mode:parallel"),
+        ]
+        minf_row = [
+            (("● " if abs(min_f - v) < 0.01 else "") + f"≥{v:.2f}%", f"met:minf:{v}")
+            for v in (0.10, 0.25, 0.40)
+        ]
+        rows = pool_btns + [mode_row, minf_row, [("« Meteora LP", "met:menu"), MENU_BTN]]
+        self.api.send("\n".join(lines), rows)
 
     def meteora_paper_screen(self) -> None:
         text = (
@@ -1241,6 +1287,20 @@ class Control:
             self.meteora_send_csv()
         elif cmd == "met:help":
             self.meteora_help()
+        elif cmd == "met:cfg":
+            self.meteora_config_screen()
+        elif cmd.startswith("met:tog:"):
+            _ok, msg = meteora_ctl.toggle_pool(cmd[8:])
+            self.meteora_config_screen(msg)
+        elif cmd.startswith("met:mode:"):
+            _ok, msg = meteora_ctl.set_allocation_mode(cmd[9:])
+            self.meteora_config_screen(msg)
+        elif cmd.startswith("met:minf:"):
+            try:
+                _ok, msg = meteora_ctl.set_min_fee_tvl(float(cmd[9:]))
+            except ValueError:
+                msg = "Некорректное значение порога."
+            self.meteora_config_screen(msg)
         elif kind == "text":
             self.menu()                  # любое другое сообщение — меню
 
