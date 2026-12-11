@@ -13,6 +13,32 @@ dotenv.config({ path: path.join(ROOT_DIR, ".env") });
 export const USDC_MINT = new PublicKey("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v");
 export const SOL_MINT = new PublicKey("So11111111111111111111111111111111111111112");
 
+export const DIRECT_TOKEN_MINTS: Record<
+  string,
+  { mint: PublicKey; decimals: number; poolAddress: string }
+> = {
+  cbBTC: {
+    mint: new PublicKey("cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij"),
+    decimals: 8,
+    poolAddress: "7ubS3GccjhQY99AYNKXjNJqnXjaokEdfdV915xnCb96r",
+  },
+  WBTC: {
+    mint: new PublicKey("3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh"),
+    decimals: 8,
+    poolAddress: "4kdxjt8pKEW4qV4ji4HANixwswDJw3Egn8L4x2BEWQqT",
+  },
+  JLP: {
+    mint: new PublicKey("27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4"),
+    decimals: 6,
+    poolAddress: "8e8EiakqpXzeJoZ1h5ZrTSN6SsXXukP2JN2E9N6cFwKm",
+  },
+  JUP: {
+    mint: new PublicKey("JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN"),
+    decimals: 6,
+    poolAddress: "C8Gr6AUuq9hEdSYJzoEpNcdjpojPZwqG5MtQbeouNNwg",
+  },
+};
+
 export interface PoolMeta {
   label: string;
   pairKey: string;
@@ -218,7 +244,7 @@ export function loadConfig(): BotConfig {
 export async function getWalletBalances(
   connection: Connection,
   owner: PublicKey
-): Promise<{ sol: number; usdc: number }> {
+): Promise<{ sol: number; usdc: number; tokens: Record<string, number> }> {
   const lamports = await connection.getBalance(owner, "confirmed");
   const sol = lamports / LAMPORTS_PER_SOL;
   let usdc = 0;
@@ -229,7 +255,17 @@ export async function getWalletBalances(
   } catch {
     usdc = 0;
   }
-  return { sol, usdc };
+  const tokens: Record<string, number> = {};
+  for (const [sym, info] of Object.entries(DIRECT_TOKEN_MINTS)) {
+    try {
+      const ata = await getAssociatedTokenAddress(info.mint, owner);
+      const acc = await getAccount(connection, ata, "confirmed");
+      tokens[sym] = Number(acc.amount) / 10 ** info.decimals;
+    } catch {
+      tokens[sym] = 0;
+    }
+  }
+  return { sol, usdc, tokens };
 }
 
 export interface PoolTrackState {

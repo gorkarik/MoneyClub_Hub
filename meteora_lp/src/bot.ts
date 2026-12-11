@@ -10,6 +10,7 @@ import {
 } from "@solana/web3.js";
 import {
   ALLOWED_POOLS,
+  DIRECT_TOKEN_MINTS,
   BotConfig,
   BotState,
   LivePositionSnapshot,
@@ -403,6 +404,117 @@ async function openBestPosition(
   return res.ok;
 }
 
+
+async function openDirectTokenPosition(
+  connection: Connection,
+  user: Keypair,
+  cfg: BotConfig,
+  settings: UserMeteoraSettings,
+  solPrice: number,
+  state: BotState,
+  excludePools: Set<string>
+): Promise<boolean> {
+  const balances = await getWalletBalances(connection, user.publicKey);
+  if (balances.sol < 0.09) return false;
+
+  const enabledSet = new Set(settings.enabled_pools);
+  const openPairs = new Set<string>();
+  for (const ex of excludePools) {
+    const m = ALLOWED_POOLS[ex];
+    if (m) openPairs.add(m.pairKey);
+  }
+
+  for (const [sym, info] of Object.entries(DIRECT_TOKEN_MINTS)) {
+    const amt = balances.tokens[sym] || 0;
+    if (amt <= 0) continue;
+    const meta = ALLOWED_POOLS[info.poolAddress];
+    if (!meta || !enabledSet.has(meta.pairKey)) continue;
+    if (excludePools.has(info.poolAddress) || openPairs.has(meta.pairKey)) continue;
+
+    try {
+      const pk = new PublicKey(info.poolAddress);
+      const dlmm = await DLMM.create(connection, pk);
+      const { activeBin } = await dlmm.getPositionsByUserAndLbPair(user.publicKey);
+      const poolRatio = Number(dlmm.fromPricePerLamport(Number(activeBin.price)));
+      const yUsd = meta.ySymbol === "SOL" ? solPrice : 1.0;
+      const xUsdPrice = poolRatio * yUsd;
+      const tokenUsd = amt * xUsdPrice;
+
+      if (tokenUsd < 15) {
+        log(`На кошельке найден ${sym} (${amt.toFixed(4)} ≈ $${tokenUsd.toFixed(2)}), меньше минимума $15 — пропускаю.`);
+        continue;
+      }
+
+      const bins = cfg.rangeBinsEachSide;
+      const minBinId = activeBin.binId;
+      const maxBinId = activeBin.binId + bins;
+      const totalXAmount = new BN(Math.floor(amt * 0.99 * 10 ** info.decimals));
+      const totalYAmount = new BN(0);
+      const strategyParams = {
+        minBinId,
+        maxBinId,
+        strategyType: StrategyType.BidAsk,
+        singleSidedX: true,
+      };
+
+      const quote = await dlmm.quoteCreatePosition({ strategy: strategyParams });
+      log(
+        `Прямой вход ${sym} (${meta.label}): позиций=${quote.positionCount}, возвратный залог=${quote.positionCost.toFixed(4)} SOL, binArrays=${quote.binArrayCost.toFixed(4)} SOL`
+      );
+      if (quote.binArrayCost > 0.001 || quote.positionCount > 1) {
+        log(`ОТМЕНА БЕЗОПАСНОСТИ (${sym}): binArrayCost=${quote.binArrayCost.toFixed(4)}, posCount=${quote.positionCount}`);
+        continue;
+      }
+      if (balances.sol - quote.positionCost < 0.03) {
+        log(`ОТМЕНА БЕЗОПАСНОСТИ (${sym}): после залога останется < 0.03 SOL на газ.`);
+        continue;
+      }
+
+      const posKp = Keypair.generate();
+      const tx = await dlmm.initializePositionAndAddLiquidityByStrategy({
+        positionPubKey: posKp.publicKey,
+        user: user.publicKey,
+        totalXAmount,
+        totalYAmount,
+        strategy: strategyParams,
+        slippage: 3,
+      });
+
+      const modeDesc = `Односторонний ${sym} BidAsk [${minBinId}..${maxBinId}] (${(amt * 0.99).toFixed(4)} ${sym} ≈ $${tokenUsd.toFixed(2)} в ${meta.label}, без свапа)`;
+      log(`Готовлю прямой вход: ${modeDesc}`);
+      const res = await executeOrSimulate(connection, tx, [user, posKp], cfg.dryRun, `Прямое открытие ${modeDesc}`);
+      if (res.ok && !cfg.dryRun) {
+        state.pools[info.poolAddress] = {
+          outOfRangeSince: null,
+          lastRebalanceAt: Date.now(),
+        };
+        state.totalGasSol += EST_TX_GAS_SOL;
+        saveState(state);
+        appendEvent({
+          mode: "live",
+          event: "OPEN",
+          pool: meta.pairKey,
+          amountUsd: tokenUsd,
+          gasSol: EST_TX_GAS_SOL,
+          txSig: res.sig,
+          note: modeDesc,
+        });
+        await sendTelegram(
+          cfg,
+          `🟢 <b>Открыта позиция (прямой токен)</b>\n` +
+            `Пул: <b>${meta.label}</b>\n` +
+            `${modeDesc}\n` +
+            (res.sig ? `<a href="https://solscan.io/tx/${res.sig}">Solscan</a>` : "")
+        );
+        return true;
+      }
+    } catch (e: any) {
+      log(`Ошибка прямого входа ${sym}: ${e?.message || e}`);
+    }
+  }
+  return false;
+}
+
 async function closePoolPositions(
   connection: Connection,
   user: Keypair,
@@ -601,6 +713,20 @@ async function tick(connection: Connection, user: Keypair, cfg: BotConfig, state
   }
 
   const openPoolAddrs = new Set(activeEntries.map((e) => e.poolAddressStr));
+
+  // 0) Direct token deposit check (JUP, JLP, WBTC, cbBTC on wallet -> single-sided X without swap)
+  if (!state.stopLossTriggered) {
+    const openedDirect = await openDirectTokenPosition(
+      connection,
+      user,
+      cfg,
+      settings,
+      solPrice,
+      state,
+      openPoolAddrs
+    );
+    if (openedDirect) return;
+  }
 
   // 1) Open new positions if below target pool count and enough free capital
   if (activeEntries.length < maxPoolsTarget && !state.stopLossTriggered) {
