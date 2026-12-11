@@ -1,0 +1,27 @@
+# Secrets & runtime config (NEVER commit)
+.env
+.env.*
+!.env.example
+config.yaml
+tickers/
+logs/
+*.log
+*.pem
+*.key
+*.db
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Node / Meteora LP
+meteora_lp/node_modules/
+meteora_lp/dist/
+
+# Tmux & OS
+.moneyclub-tmux.conf
+.DS_Store
+Thumbs.db

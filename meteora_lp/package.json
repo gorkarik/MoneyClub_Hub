@@ -1,0 +1,27 @@
+{
+  "name": "moneyclub-meteora-lp",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Conservative Solana Meteora DLMM LP module for MoneyClub v3 (zero swaps, zero transfers)",
+  "scripts": {
+    "bot": "tsx src/bot.ts",
+    "status": "tsx src/status.ts",
+    "close-all": "tsx src/close-all.ts",
+    "preflight": "tsx src/preflight.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@meteora-ag/dlmm": "^1.9.14",
+    "@solana/spl-token": "^0.4.14",
+    "@solana/web3.js": "^1.98.4",
+    "bn.js": "^5.2.1",
+    "bs58": "^6.0.0",
+    "dotenv": "^16.4.7"
+  },
+  "devDependencies": {
+    "@types/bn.js": "^5.1.6",
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}
