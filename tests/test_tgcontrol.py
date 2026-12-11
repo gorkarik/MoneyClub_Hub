@@ -209,7 +209,7 @@ def test_mode_and_strategy_saved(ctl):
     import club
     ctl.handle("text", "/mode")
     d = ctl.api.datas()
-    assert "ab:Доход" in d and "st:grid" in d and "st:retrace" in d and "qh:toggle" in d
+    assert "ab:Доход" in d and "st:grid" in d and "st:retrace" in d
     ctl.handle("button", "ab:Доход")
     assert club.autoband_profile(club.autoband_values()) == "Доход"
     ctl.handle("button", "st:grid")

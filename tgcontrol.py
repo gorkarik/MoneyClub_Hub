@@ -66,8 +66,7 @@ HELP = (
     "работают с парой, которая указана в шапке.\n"
     "🛠 Настроить пару — проверит пару на биржах, поставит центр коридора по "
     "записи цен, вернёт пороги и включит автокоридор.\n"
-    "⚙️ Режим и стратегия — выбор из 5 стратегий (1..5), автокоридор и "
-    "🌙 Тихие часы МСК (команда /quiet on или /quiet off).\n"
+    "⚙️ Режим и стратегия — выбор из 5 стратегий (1..5) и автокоридор.\n"
     "📏 Лимиты — размер позиции и сделки.  🛑 Стоп-лосс — стоп по "
     "убытку за сессию.\n"
     "🌊 Meteora LP — отдельный бот пулов на Solana (/meteora).\n"
@@ -245,14 +244,12 @@ def settings_line(pair=None) -> str:
         v = club.cfg_values(pair)
         ab = club.autoband_values()
         lim = v["max_loss_pct"]
-        q = v.get("quiet_hours_msk", "") or ""
-        q_txt = f"🌙 Тихие часы МСК: {q}" if q else "☀️ Тихие часы: выкл"
         return (f"{club.strategy_label(v['exec_mode'])} · "
                 f"{club.autoband_short(ab)}\n"
                 f"Лимит {club.usd(v['pos_entropy'])} / сделка "
                 f"{club.usd(v['order'])} · стоп "
                 + (f"{club.fmt(lim, True)}%" if lim > 0 else "выкл")
-                + f" · плечо {int(v.get('leverage', 0) or 0)}x\n{q_txt}")
+                + f" · плечо {int(v.get('leverage', 0) or 0)}x")
     except Exception as e:
         return f"Настройки не читаются: {e}"
 
@@ -646,15 +643,11 @@ class Control:
         rows.append(st_btns[:2])
         rows.append(st_btns[2:4])
         rows.append(st_btns[4:])
-        q_spec = v.get("quiet_hours_msk", "") or ""
-        rows.append([("🌙 Тихие часы МСК: ВКЛ" if q_spec else "☀️ Тихие часы МСК: ВЫКЛ",
-                      "qh:toggle")])
         rows.append([MENU_BTN])
         notes = "\n".join(f"• {n}: {t}" for n, _s, _c, t
                           in club.AUTOBAND_PROFILES)
-        q_line = f"🌙 Тихие часы МСК: <b>{html.escape(q_spec)}</b>" if q_spec else "☀️ Тихие часы МСК: выключены"
         self.api.send(
-            "⚙️ <b>Режим, стратегия и тихие часы</b>\n\n"
+            "⚙️ <b>Режим и стратегия</b>\n\n"
             "Автокоридор — КОГДА входить (для №1 и №2):\n" + notes +
             "\n\nСтратегии (1–5):\n"
             "• №1: обе ноги сразу\n"
@@ -663,7 +656,7 @@ class Control:
             "• №4: спокойный откат (после HFT-пика)\n"
             "• №5: адаптивная сетка (4–8 bps, ночью ×1.5)\n\n"
             f"Сейчас: <b>{html.escape(club.strategy_label(smode), quote=False)}</b> · "
-            f"{html.escape(club.autoband_short(ab), quote=False)}\n{q_line}", rows, html_text=True)
+            f"{html.escape(club.autoband_short(ab), quote=False)}", rows, html_text=True)
 
     def set_mode(self, name: str) -> None:
         prof = next((p for p in club.AUTOBAND_PROFILES if p[0] == name), None)
@@ -688,11 +681,11 @@ class Control:
         cur = (v.get("quiet_hours_msk", "") or "").strip()
         if cur:
             self.change([("execution", "quiet_hours_msk", '""')],
-                        "Тихие часы МСК выключены")
+                        "Пауза по часам UTC выключена")
         else:
             self.change([("execution", "quiet_hours_msk",
                           f'"{DEFAULT_QUIET_HOURS}"')],
-                        f"Тихие часы МСК включены ({DEFAULT_QUIET_HOURS})")
+                        f"Пауза по часам UTC включена ({DEFAULT_QUIET_HOURS})")
 
     def set_quiet(self, args: List[str]) -> None:
         from entropy_arb.quiethours import DEFAULT_QUIET_HOURS, parse_windows
@@ -703,18 +696,18 @@ class Control:
         low = raw.lower()
         if low in ("off", "выкл", "0", "none", "no"):
             self.change([("execution", "quiet_hours_msk", '""')],
-                        "Тихие часы МСК выключены")
+                        "Пауза по часам UTC выключена")
             return
         if low in ("on", "вкл", "1", "default"):
             self.change([("execution", "quiet_hours_msk",
                           f'"{DEFAULT_QUIET_HOURS}"')],
-                        f"Тихие часы МСК включены ({DEFAULT_QUIET_HOURS})")
+                        f"Пауза по часам UTC включена ({DEFAULT_QUIET_HOURS})")
             return
         if not parse_windows(raw):
-            self.menu("Неверный формат окон. Пример: /quiet 06:00-11:00,14:00-15:00 или /quiet off")
+            self.menu("Неверный формат окон. Пример: /quiet 03:00-08:00,11:00-12:00 или /quiet off")
             return
         self.change([("execution", "quiet_hours_msk", f'"{raw}"')],
-                    f"Тихие часы МСК: {raw}")
+                    f"Пауза по часам UTC: {raw}")
 
     # -- пара
     def pair_screen(self) -> None:

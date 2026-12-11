@@ -1596,15 +1596,13 @@ def status_lines():
         calib = (f"центр {fmt(v['midline_bps'])} "
                  f"(+{fmt(v['upper_bps'])} / −{fmt(v['lower_bps'])})"
                  if is_calibrated(v) else "[yellow]не откалиброван[/yellow]")
-        q = v.get("quiet_hours_msk", "")
-        q_txt = f"🌙 тихие МСК {q}" if q else "☀️ тихие часы выкл"
         lev = int(v.get("leverage", 0) or 0)
         lev_txt = f"плечо {lev}x" if lev > 0 else "плечо вручную"
         div_txt = "разведение авто" if (v.get("diversify_enabled") and v.get("diversify_auto")) else (
             "разведение вкл" if v.get("diversify_enabled") else "разведение выкл")
         info = (f"ключи {'✔' if keys_ok else '✘ не настроены'} · "
                 f"лимит {usd(v['pos_entropy'])} · {loss_lim} · {calib}\n"
-                f"{strategy_label(v['exec_mode'])} · {lev_txt} · {q_txt} · {div_txt}")
+                f"{strategy_label(v['exec_mode'])} · {lev_txt} · {div_txt}")
     except Exception:
         info = ("[red]настройки не читаются (config.yaml или файл пары в "
                 "tickers/) — проверьте файл[/red]")
@@ -2784,7 +2782,6 @@ def action_settings() -> None:
             for key, label in items:
                 console.print(f"  {key}  {label}", markup=False)
             lim = v["max_loss_pct"] if v else 0
-            q_spec = (v.get("quiet_hours_msk", "") or "") if v else ""
             common = [
                 ("3", "Лимиты позиции и сделки" + (
                     f" — сейчас {usd(v['pos_entropy'])} / {usd(v['order'])}"
@@ -2795,23 +2792,21 @@ def action_settings() -> None:
                 ("5", "Стоп по убытку" + ((" — " + (f"{fmt(lim)}% за сессию"
                                                     if lim > 0 else "выключен"))
                                           if v else "")),
-                ("6", "Тихие часы МСК — " + (f"вкл ({q_spec})" if q_spec
-                                             else "выключены")),
-                ("7", "Ключи бирж (.env)"),
-                ("8", "Telegram — уведомления и /menu"),
-                ("9", "Дополнительно — плечо, разведение, спред, комиссии"),
-                ("10", f"Meteora LP (Solana) — пулы и Умный перелив "
-                       f"({len(meteora_ctl.load_settings()['enabled_pools'])} пул.)"),
+                ("6", "Ключи бирж (.env)"),
+                ("7", "Telegram — уведомления и /menu"),
+                ("8", "Дополнительно — плечо, разведение, спред, комиссии"),
+                ("9", f"Meteora LP (Solana) — пулы и Умный перелив "
+                      f"({len(meteora_ctl.load_settings()['enabled_pools'])} пул.)"),
             ]
             console.print("\n  [bold]Общие для всех пар[/bold]")
             choice = menu(common)
             actions = {"1": thresholds_menu,
                        "2": lambda: pick_pair_for_menus("Настройки · пара"),
                        "3": limits_menu, "4": strategy_menu,
-                       "5": loss_menu, "6": quiet_hours_menu,
-                       "7": keys_menu, "8": telegram_menu,
-                       "9": advanced_menu,
-                       "10": meteora_settings_menu}
+                       "5": loss_menu,
+                       "6": keys_menu, "7": telegram_menu,
+                       "8": advanced_menu,
+                       "9": meteora_settings_menu}
             try:
                 if choice == "0":
                     break
@@ -2959,24 +2954,19 @@ def autoband_menu() -> None:
 
 
 def quiet_hours_menu() -> None:
-    """Управление фильтром «тихих часов» МСК (блокирует новые входы, закрытие идёт)."""
+    """Управление фильтром паузы по часам UTC (блокирует новые входы, закрытие идёт)."""
     from entropy_arb.quiethours import DEFAULT_QUIET_HOURS, parse_windows
     while True:
         v = cfg_values()
         cur = (v.get("quiet_hours_msk", "") or "").strip()
-        header("Настройки · Тихие часы МСК")
-        console.print("  [dim]Во время тихих часов бот НЕ открывает новые позиции\n"
-                      "  (чтобы переждать токсичные часы и открытия рынков), но\n"
-                      "  всегда закрывает уже открытые позиции по прибыли/центру.\n"
-                      "  Эту функцию можно свободно включать и отключать здесь\n"
-                      "  или в Telegram (/menu → Режим и стратегия).[/dim]\n")
-        console.print("  Сейчас: " + (f"[green]вкл ({cur})[/green]" if cur
-                                      else "[yellow]выключены[/yellow]") + "\n")
+        header("Настройки · Пауза по часам UTC")
+        console.print("  Сейчас: " + (f"[green]вкл ({cur} UTC)[/green]" if cur
+                                      else "[yellow]выключено[/yellow]") + "\n")
         items = [
-            ("1", "Выключить тихие часы" if cur else
-                  f"Включить по умолчанию ({DEFAULT_QUIET_HOURS})"),
-            ("2", f"Поставить стандартное расписание ({DEFAULT_QUIET_HOURS})"),
-            ("3", "Ввести свои окна (МСК, формат ЧЧ:ММ-ЧЧ:ММ через запятую)"),
+            ("1", "Выключить" if cur else
+                  f"Включить по умолчанию ({DEFAULT_QUIET_HOURS} UTC)"),
+            ("2", f"Поставить стандартное расписание ({DEFAULT_QUIET_HOURS} UTC)"),
+            ("3", "Ввести свои окна (UTC, формат ЧЧ:ММ-ЧЧ:ММ через запятую)"),
         ]
         ch = menu(items)
         if ch == "0":
@@ -2990,12 +2980,12 @@ def quiet_hours_menu() -> None:
                             f'"{DEFAULT_QUIET_HOURS}"')])
             pause()
         elif ch == "3":
-            raw = ask(f"  Окна МСК [{cur or DEFAULT_QUIET_HOURS}] › ")
+            raw = ask(f"  Окна UTC [{cur or DEFAULT_QUIET_HOURS}] › ")
             if not raw:
                 continue
             if not parse_windows(raw):
                 console.print("  [red]✘ Неверный формат. Пример: "
-                              "06:00-11:00,14:00-15:00[/red]")
+                              "03:00-08:00,11:00-12:00[/red]")
                 pause()
                 continue
             apply_changes([("execution", "quiet_hours_msk", f'"{raw}"')])
