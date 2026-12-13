@@ -426,7 +426,7 @@ async function openDirectTokenPosition(
 
   for (const [sym, info] of Object.entries(DIRECT_TOKEN_MINTS)) {
     const amt = balances.tokens[sym] || 0;
-    if (amt <= 0) continue;
+    if (amt <= 0.0001) continue;
     const meta = ALLOWED_POOLS[info.poolAddress];
     if (!meta || !enabledSet.has(meta.pairKey)) continue;
     if (excludePools.has(info.poolAddress) || openPairs.has(meta.pairKey)) continue;
@@ -563,10 +563,42 @@ async function closePoolPositions(
   return allOk;
 }
 
+async function computeWalletTokensUsd(
+  tokens: Record<string, number>,
+  solPrice: number
+): Promise<number> {
+  let total = 0;
+  for (const [sym, info] of Object.entries(DIRECT_TOKEN_MINTS)) {
+    const amt = tokens[sym] || 0;
+    if (amt <= 0.0001) continue;
+    const meta = ALLOWED_POOLS[info.poolAddress];
+    if (!meta) continue;
+    try {
+      const res = await fetch(
+        `https://dlmm.datapi.meteora.ag/pools/${info.poolAddress}`,
+        { signal: AbortSignal.timeout(6000) }
+      );
+      if (!res.ok) continue;
+      const d = (await res.json()) as any;
+      const tokenXPrice = Number(d?.token_x?.price || 0);
+      const fallbackPrice =
+        Number(d?.current_price || 0) * (meta.ySymbol === "SOL" ? solPrice : 1.0);
+      const priceUsd = tokenXPrice > 0 ? tokenXPrice : fallbackPrice;
+      if (priceUsd > 0) {
+        total += amt * priceUsd;
+      }
+    } catch {
+      // skip on transient network timeout so tick never crashes
+    }
+  }
+  return total;
+}
+
 async function tick(connection: Connection, user: Keypair, cfg: BotConfig, state: BotState) {
   const settings = loadUserSettings();
   const solPrice = await fetchSolPriceUsd(connection);
   const balances = await getWalletBalances(connection, user.publicKey);
+  const extraTokensUsd = await computeWalletTokensUsd(balances.tokens, solPrice);
   const activeEntries = await findAllActivePositions(
     connection,
     user.publicKey,
@@ -577,7 +609,7 @@ async function tick(connection: Connection, user: Keypair, cfg: BotConfig, state
 
   const lpUsd = activeEntries.reduce((s, e) => s + e.lpUsd, 0);
   const unclaimedUsd = activeEntries.reduce((s, e) => s + e.unclaimedUsd, 0);
-  const walletUsd = balances.sol * solPrice + balances.usdc;
+  const walletUsd = balances.sol * solPrice + balances.usdc + extraTokensUsd;
   const totalEquityUsd = walletUsd + lpUsd + unclaimedUsd;
 
   if (state.hodlAnchorSol <= 0 && state.hodlAnchorUsdc <= 0 && totalEquityUsd > 0) {
@@ -668,6 +700,9 @@ async function tick(connection: Connection, user: Keypair, cfg: BotConfig, state
 
   // Daily stop-loss protection
   if (dayDropPct <= -cfg.dailyStopLossPct) {
+    if (state.stopLossTriggered && activeEntries.length === 0) {
+      return;
+    }
     log(
       `АВАРИЙНЫЙ СТОП-ЛОСС: просадка ${dayDropPct.toFixed(2)}% <= -${cfg.dailyStopLossPct}%. Закрываю позиции.`
     );
@@ -728,9 +763,11 @@ async function tick(connection: Connection, user: Keypair, cfg: BotConfig, state
     if (openedDirect) return;
   }
 
-  // 1) Open new positions if below target pool count and enough free capital
-  if (activeEntries.length < maxPoolsTarget && !state.stopLossTriggered) {
-    const remainingSlots = maxPoolsTarget - activeEntries.length;
+  // 1) Open new positions if enabled pools are below target count and enough free capital
+  const enabledSet = new Set(settings.enabled_pools);
+  const openEnabledCount = activeEntries.filter((e) => enabledSet.has(e.meta.pairKey)).length;
+  if (openEnabledCount < maxPoolsTarget && !state.stopLossTriggered) {
+    const remainingSlots = maxPoolsTarget - openEnabledCount;
     await openBestPosition(
       connection,
       user,
