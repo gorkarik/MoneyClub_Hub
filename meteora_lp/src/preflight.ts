@@ -1,24 +1,33 @@
 import DLMM, { StrategyType } from "@meteora-ag/dlmm";
-import { Connection } from "@solana/web3.js";
-import { getWalletBalances, loadConfig, parseKeypair, recommendedMaxPools } from "./config";
+import { Connection, PublicKey } from "@solana/web3.js";
+import {
+  SOL_USDC_REF_POOL,
+  getWalletBalances,
+  loadConfig,
+  parseKeypair,
+  recommendedMaxPools,
+  resolveProfile,
+} from "./config";
 
-/**
- * Pre-flight check before starting live Meteora LP bot.
- * Verifies: private key format, RPC connectivity, wallet balance, SOL reserve,
- * and Meteora quoteCreatePosition safety guard. Never prints the private key.
- */
 async function main() {
-  const cfg = loadConfig();
+  const profile = resolveProfile();
+  const cfg = loadConfig(profile);
   const user = parseKeypair(cfg.privateKey);
+  if (!cfg.rpcUrl) {
+    throw new Error("METEORA_RPC_URL пустой в .env");
+  }
   const t0 = Date.now();
   const connection = new Connection(cfg.rpcUrl, "confirmed");
   await connection.getSlot("confirmed");
   const rpcMs = Date.now() - t0;
 
-  const balances = await getWalletBalances(connection, user.publicKey);
+  const balances = await getWalletBalances(connection, user.publicKey, profile);
+  const refSolDlmm = await DLMM.create(connection, new PublicKey(SOL_USDC_REF_POOL));
+  const { activeBin: solBin } = await refSolDlmm.getPositionsByUserAndLbPair(user.publicKey);
+  const solPrice = Number(refSolDlmm.fromPricePerLamport(Number(solBin.price)));
+
   const dlmm = await DLMM.create(connection, cfg.defaultPoolAddress);
   const { activeBin } = await dlmm.getPositionsByUserAndLbPair(user.publicKey);
-  const solPrice = Number(dlmm.fromPricePerLamport(Number(activeBin.price)));
 
   const quote = await dlmm.quoteCreatePosition({
     strategy: {
@@ -32,11 +41,15 @@ async function main() {
   const maxPools = cfg.maxPoolsOverride ?? recommendedMaxPools(totalUsd);
   const result = {
     ok: balances.sol >= cfg.minSolReserve && quote.binArrayCost <= 0.001,
+    profile,
     wallet: user.publicKey.toBase58(),
     rpcMs,
     solPriceUsd: Number(solPrice.toFixed(2)),
     solBalance: Number(balances.sol.toFixed(4)),
     usdcBalance: Number(balances.usdc.toFixed(2)),
+    tokens: Object.fromEntries(
+      Object.entries(balances.tokens).filter(([, v]) => v > 0.0001)
+    ),
     totalUsd: Number(totalUsd.toFixed(2)),
     minSolReserve: cfg.minSolReserve,
     reserveOk: balances.sol >= cfg.minSolReserve,

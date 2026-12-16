@@ -1,12 +1,13 @@
-import { BotConfig } from "./config";
+import { BotConfig, getProfileBadge } from "./config";
 
 /**
- * Sends a notification through the shared MoneyClub Telegram bot.
- * Never polls getUpdates (only tgcontrol.py polls), so there are zero conflicts.
+ * Sends a notification through the dedicated Dual-Wallet Meteora Telegram bot.
+ * Never polls getUpdates (only tg_bot.py polls).
  */
 export async function sendTelegram(cfg: BotConfig, htmlText: string): Promise<void> {
   if (!cfg.telegramToken || !cfg.telegramChatId) return;
-  const header = "🌊 <b>MONEY CLUB · Meteora LP (Solana)</b>\n━━━━━━━━━━━━━━━━━━\n";
+  const badge = getProfileBadge(cfg.profile);
+  const header = `🌊 <b>Meteora Dual Bot · [${badge}]</b>\n━━━━━━━━━━━━━━━━━━\n`;
   try {
     const res = await fetch(`https://api.telegram.org/bot${cfg.telegramToken}/sendMessage`, {
       method: "POST",

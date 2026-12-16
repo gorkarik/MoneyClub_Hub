@@ -169,9 +169,23 @@ class Api:
             return False
 
     def set_commands(self) -> None:
-        """В списке команд Telegram — только /menu."""
+        """Список команд Telegram + постоянная кнопка Меню."""
         self.call("setMyCommands", {"commands": [
-            {"command": "menu", "description": "Меню MoneyClub Hub"}]})
+            {"command": "menu", "description": "Меню MoneyClub Hub"},
+            {"command": "meteora", "description": "Meteora LP (Консервативный + RWA)"},
+            {"command": "help", "description": "Справка"},
+        ]})
+
+    def send_persistent_menu_button(self) -> None:
+        self.call("sendMessage", {
+            "chat_id": self.chat_id,
+            "text": "⌨️ Кнопка «🌊 Меню» закреплена внизу экрана.",
+            "reply_markup": {
+                "keyboard": [[{"text": "🌊 Меню"}, {"text": "🔄 Статус"}]],
+                "resize_keyboard": True,
+                "is_persistent": True,
+            },
+        })
 
     def updates(self, timeout: int = 25) -> list:
         payload = {"timeout": timeout,
@@ -196,18 +210,28 @@ class Api:
 
 
 def parse(update: dict, chat_id: str):
-    """(вид, текст, id_кнопки, id_сообщения) для нашего чата; None для
-    чужих."""
+    """(вид, текст, id_кнопки, id_сообщения) строго для личного чата владельца; None для чужих."""
     if "callback_query" in update:
         q = update["callback_query"]
         msg = q.get("message") or {}
-        chat = (msg.get("chat") or {}).get("id")
-        if str(chat) != str(chat_id):
+        chat_obj = msg.get("chat") or {}
+        sender = q.get("from") or {}
+        if str(chat_obj.get("id", "")) != str(chat_id):
+            return None
+        if chat_obj.get("type") and chat_obj.get("type") != "private":
+            return None
+        if sender and (str(sender.get("id", "")) != str(chat_id) or sender.get("is_bot")):
             return None
         return "button", str(q.get("data") or ""), q.get("id"), \
             msg.get("message_id")
     msg = update.get("message") or {}
-    if str((msg.get("chat") or {}).get("id", "")) != str(chat_id):
+    chat_obj = msg.get("chat") or {}
+    sender = msg.get("from") or {}
+    if str(chat_obj.get("id", "")) != str(chat_id):
+        return None
+    if chat_obj.get("type") and chat_obj.get("type") != "private":
+        return None
+    if sender and (str(sender.get("id", "")) != str(chat_id) or sender.get("is_bot")):
         return None
     text = (msg.get("text") or "").strip()
     if not text:
@@ -929,95 +953,169 @@ class Control:
                       + (out or "Сделок за период нет."),
                       [[("Другой период", "report"), MENU_BTN]])
 
-    # -- Meteora LP (Solana)
-    def meteora_menu(self, note: str = "") -> None:
-        info = meteora_ctl.status_summary()
+    # -- Meteora LP (Solana: Консервативный + RWA, v2.3.1)
+    @staticmethod
+    def _met_fmt_price(val: float) -> str:
+        if val >= 1000:
+            return f"{val:,.0f}"
+        if val >= 10:
+            return f"{val:,.2f}"
+        if val >= 0.1:
+            return f"{val:.4f}"
+        return f"{val:.6g}"
+
+    @classmethod
+    def _met_price_bar(cls, low: float, cur: float, high: float, y_sym: str) -> str:
+        if high <= low or low <= 0:
+            return ""
+        ratio = max(0.0, min(1.0, (cur - low) / (high - low)))
+        pos = round(ratio * 10)
+        return f"{cls._met_fmt_price(low)} {'─' * pos}●{'─' * (10 - pos)} {cls._met_fmt_price(high)} {y_sym}"
+
+    def _met_profile_block(self, profile: str) -> list:
+        info = meteora_ctl.status_summary(profile)
         st = info.get("state") or {}
+        cfg = meteora_ctl.load_settings(profile)
+        e = lambda s: html.escape(str(s), quote=False)  # noqa: E731
+        if not info["running"]:
+            badge = "⏹ Остановлен"
+        elif st.get("stopLossTriggered"):
+            badge = "🛑 СТОП-ЛОСС"
+        elif cfg.get("pause_entries"):
+            badge = "⏸ Входы на паузе"
+        elif info["mode"] == "paper":
+            badge = f"🧪 Бумажный (${float(st.get('initialDepositUsd') or 0):,.0f})"
+        else:
+            badge = "🟢 Работает (LIVE)"
+        lines = [f"<b>{meteora_ctl.profile_title(profile)}</b> · {badge}"]
+        if st and st.get("updatedAt"):
+            eq = float(st.get("totalUsd") or 0)
+            hodl = float(st.get("hodlUsd") or eq)
+            lp = float(st.get("lpUsd") or 0)
+            uncl = float(st.get("unclaimedUsd") or 0)
+            cl = float(st.get("totalFeesClaimedUsd") or 0)
+            lines.append(f"  Оценка: <b>${eq:,.2f}</b> (vs HODL {eq - hodl:+.2f}$) · LP ${lp:,.2f}")
+            lines.append(f"  Комиссии: <b>${uncl:.2f}</b> (собрано ${cl:.2f})")
+            for p in st.get("positions") or []:
+                b = "🟢" if p.get("inRange") else "🟡"
+                lines.append(
+                    f"    {b} {e(p.get('pair') or '')}: ${float(p.get('lpUsd') or 0):,.2f} "
+                    f"(fee ${float(p.get('unclaimedUsd') or 0):.3f})"
+                )
+                bar = self._met_price_bar(
+                    float(p.get("priceLow") or 0),
+                    float(p.get("currentPrice") or 0),
+                    float(p.get("priceHigh") or 0),
+                    str(p.get("ySymbol") or ""),
+                )
+                if bar:
+                    lines.append(f"      <code>{e(bar)}</code>")
+        elif not meteora_ctl.has_profile_key(profile):
+            lines.append("  <i>Ключ не задан (настройте в moneyclub → Настройки → Ключи).</i>")
+        else:
+            lines.append("  <i>Ожидание первого тика…</i>")
+        return lines
+
+    def meteora_menu(self, note: str = "") -> None:
         e = lambda s: html.escape(str(s), quote=False)  # noqa: E731
         lines = []
         if note:
             lines += [e(note), ""]
-        lines.append("🌊 <b>Meteora DLMM LP · Solana</b>")
-        lines.append(e(meteora_ctl.settings_short_summary()))
-        if info["running"]:
-            mode_s = ("🟢 <b>LIVE (реальные средства)</b>" if info["mode"] == "live"
-                      else f"🧪 <b>Бумажный тест</b> (${float(st.get('initialDepositUsd') or 0):,.0f})")
-            lines.append(f"Статус: {mode_s}")
-        else:
-            lines.append("Статус: ⏹ <b>Остановлен</b>")
+        lines.append("🌊 <b>Meteora DLMM LP · Solana (v2.3.1)</b>")
+        lines.append("")
+        lines.extend(self._met_profile_block("conservative"))
+        lines.append("")
+        lines.extend(self._met_profile_block("rwa"))
 
-        if st:
-            eq = float(st.get("totalUsd") or 0)
-            hodl = float(st.get("hodlUsd") or eq)
-            uncl = float(st.get("unclaimedUsd") or 0)
-            cl = float(st.get("totalFeesClaimedUsd") or 0)
-            sol_p = float(st.get("solPriceUsd") or 0)
-            lines.append(f"Оценка: <b>${eq:,.2f}</b> (vs HODL {eq - hodl:+.2f}$)")
-            lines.append(f"Комиссии: <b>+${uncl + cl:.4f}</b> (к сбору ${uncl:.4f}) · SOL ${sol_p:.2f}")
-            if info["mode"] == "live":
-                w_sol = float(st.get("walletSol") or 0)
-                w_usdc = float(st.get("walletUsdc") or 0)
-                res_icon = "✔" if w_sol >= 0.12 else "⚠ МАЛО"
-                lines.append(f"Кошелёк: {w_sol:.4f} SOL + ${w_usdc:.2f} USDC (резерв {res_icon})")
-            positions = st.get("positions") or []
-            if positions:
-                lines.append("")
-                for p in positions:
-                    badge = "🟢" if p.get("inRange") else "🟡"
-                    lines.append(
-                        f"{badge} <b>{e(p.get('pair') or '')}</b>: "
-                        f"${float(p.get('lpUsd') or 0):,.2f} · комиссии ${float(p.get('unclaimedUsd') or 0):.4f}"
-                    )
-            else:
-                lines.append("Открытых позиций пока нет.")
-
-        if info["running"]:
-            top = [
-                [("🔄 Обновить", "met:menu"), ("⏸ Стоп (пауза)", "met:stop")],
-            ]
-            if info["mode"] == "live":
-                top.append([("🛑 Закрыть все позиции", "met:ask_close")])
-            else:
-                top.append([("💰 Перейти на LIVE", "met:ask_live"),
-                            ("🧪 Другая сумма", "met:paper")])
-        else:
-            top = [
-                [("🧪 Бумажный тест", "met:paper"), ("💰 Старт LIVE", "met:ask_live")],
-            ]
-
-        rows = top + [
-            [("⚙️ Пулы и перелив", "met:cfg")],
-            [("📄 Отчёт", "met:report"), ("📥 Скачать CSV", "met:csv")],
+        rows = [
+            [("🔄 Обновить", "met:menu")],
+            [("🛡 Консервативный", "met:w:conservative"), ("🚀 RWA (Акции)", "met:w:rwa")],
+            [("🏆 HODL / Доходность", "met:hodl:conservative"), ("📈 Рынок (APR 24ч)", "met:apr")],
             [("❓ Памятка", "met:help"), MENU_BTN],
         ]
         self.api.send("\n".join(lines), rows, html_text=True)
 
-    def meteora_config_screen(self, note: str = "") -> None:
-        cfg = meteora_ctl.load_settings()
+    def meteora_wallet_screen(self, profile: str = "conservative", note: str = "") -> None:
+        info = meteora_ctl.status_summary(profile)
+        st = info.get("state") or {}
+        cfg = meteora_ctl.load_settings(profile)
+        e = lambda s: html.escape(str(s), quote=False)  # noqa: E731
+        lines = []
+        if note:
+            lines += [e(note), ""]
+        lines.extend(self._met_profile_block(profile))
+        if st and st.get("updatedAt") and info["mode"] == "live":
+            w_sol = float(st.get("walletSol") or 0)
+            w_usdc = float(st.get("walletUsdc") or 0)
+            res_icon = "✔" if w_sol >= 0.12 else "⚠ МАЛО"
+            lines.append(f"Кошелёк: {w_sol:.4f} SOL + ${w_usdc:.2f} USDC (резерв {res_icon})")
+            if st.get("stopLossTriggered"):
+                lines.append("🛑 <b>Стоп-лосс активен до ручного сброса.</b>")
+        mode_s = "Перелив" if cfg["allocation_mode"] == "smart_rotation" else "Параллельно"
+        lines.append(
+            f"\nФильтры: {mode_s} · Fee/TVL ≥ {cfg['min_fee_tvl_24h_pct']:.2f}% · "
+            f"TVL ≥ ${cfg['min_tvl_usd']:,} · Лимит пула {cfg['max_pool_share_pct']}%"
+        )
+
+        if info["running"]:
+            if info["mode"] == "live":
+                pause_btn = (
+                    ("▶ Разрешить входы", f"met:unpause:{profile}")
+                    if cfg.get("pause_entries")
+                    else ("⏸ Пауза входов", f"met:pause:{profile}")
+                )
+                top = [[("🔄 Обновить", f"met:w:{profile}"), pause_btn]]
+                if st.get("stopLossTriggered"):
+                    top.append([("🔄 Сброс стоп-лосса", f"met:rsl:{profile}")])
+                top.append([("🛑 Закрыть все позиции", f"met:ask_close:{profile}")])
+            else:
+                top = [
+                    [("🔄 Обновить", f"met:w:{profile}"), ("⏹ Остановить тест", "met:stop")],
+                    [("💰 Перейти на LIVE", f"met:ask_live:{profile}"), ("🧪 Другая сумма", "met:paper")],
+                ]
+        else:
+            if profile == "conservative":
+                top = [[("🧪 Бумажный тест", "met:paper"), ("💰 Старт LIVE", f"met:ask_live:{profile}")]]
+            else:
+                top = [[("💰 Старт LIVE (RWA)", f"met:ask_live:{profile}")]]
+
+        rows = top + [
+            [("⚙️ Пулы и фильтры", f"met:cfg:{profile}"), ("🏆 HODL / Доходность", f"met:hodl:{profile}")],
+            [("📄 Отчёт", "met:report"), ("📥 CSV", "met:csv")],
+            [("« Meteora LP", "met:menu"), MENU_BTN],
+        ]
+        self.api.send("\n".join(lines), rows, html_text=True)
+
+    def meteora_config_screen(self, note: str = "", profile: str = "conservative") -> None:
+        cfg = meteora_ctl.load_settings(profile)
         enabled = set(cfg["enabled_pools"])
         mode = cfg["allocation_mode"]
         min_f = cfg["min_fee_tvl_24h_pct"]
+        min_t = cfg["min_tvl_usd"]
         mode_lbl = (
-            "🔄 Умный перелив в лучший" if mode == "smart_rotation"
-            else "📊 Держать параллельно"
+            "🔄 Умный перелив" if mode == "smart_rotation"
+            else "📊 Параллельно"
         )
         lines = []
         if note:
             lines += [note, ""]
         lines.extend([
-            "⚙️ Настройки Meteora LP (Solana)",
+            f"⚙️ Настройки · {meteora_ctl.profile_title(profile)}",
+            f"Режим: {mode_lbl} · Fee/TVL ≥ {min_f:.2f}%/день · TVL ≥ ${min_t:,}",
             "",
-            "Нажимайте на пулы ниже, чтобы включать или выключать их (галочки):",
-            f"Режим: {mode_lbl}",
-            f"Порог «спящего» пула: {min_f:.2f}%/день",
+            "📖 Простыми словами:",
+            "• 📊 Параллельно — бот держит сразу несколько пулов, чтобы не класть всё в одну корзину.",
+            "• 🔄 Перелив — если другой пул платит в 2× больше, бот сам переносит туда деньги (без свапов).",
+            "• Fee/TVL (0.05%–0.40%) — мин. доход пула в день. 0.05% = заходит чаще; 0.40% = ждёт только самые жирные пулы.",
+            "• TVL ($25k–$80k) — мин. размер пула. Выше = крупнее и спокойнее пул, меньше резких скачков.",
             "",
-            "Изменения сохраняются сразу и подхватываются ботом автоматически.",
+            "Нажимайте на пулы для включения/выключения:",
         ])
         pool_btns = []
         row = []
-        for pair in meteora_ctl.ALL_CONSERVATIVE_PAIRS:
+        for pair in meteora_ctl.all_pairs(profile):
             mark = "✅ " if pair in enabled else "⬜ "
-            row.append((mark + pair, f"met:tog:{pair}"))
+            row.append((mark + pair, f"met:tog:{profile}:{pair}"))
             if len(row) == 2:
                 pool_btns.append(row)
                 row = []
@@ -1025,16 +1123,20 @@ class Control:
             pool_btns.append(row)
 
         mode_row = [
-            (("● " if mode == "smart_rotation" else "") + "🔄 Умный перелив",
-             "met:mode:smart_rotation"),
+            (("● " if mode == "smart_rotation" else "") + "🔄 Перелив",
+             f"met:mode:{profile}:smart_rotation"),
             (("● " if mode == "parallel" else "") + "📊 Параллельно",
-             "met:mode:parallel"),
+             f"met:mode:{profile}:parallel"),
         ]
         minf_row = [
-            (("● " if abs(min_f - v) < 0.01 else "") + f"≥{v:.2f}%", f"met:minf:{v}")
-            for v in (0.10, 0.25, 0.40)
+            (("● " if abs(min_f - v) < 0.01 else "") + f"≥{v:.2f}%", f"met:minf:{profile}:{v}")
+            for v in (0.05, 0.15, 0.25, 0.40)
         ]
-        rows = pool_btns + [mode_row, minf_row, [("« Meteora LP", "met:menu"), MENU_BTN]]
+        tvl_row = [
+            (("● " if min_t == v else "") + f"TVL≥${v // 1000}k", f"met:tvl:{profile}:{v}")
+            for v in (25000, 40000, 80000)
+        ]
+        rows = pool_btns + [mode_row, minf_row, tvl_row, [(f"« {profile}", f"met:w:{profile}"), MENU_BTN]]
         self.api.send("\n".join(lines), rows)
 
     def meteora_paper_screen(self) -> None:
@@ -1064,28 +1166,29 @@ class Control:
         ok, msg = meteora_ctl.start_paper(amount, reset=True)
         self.meteora_menu(f"{'✅' if ok else '✘'} {msg}\n{note}")
 
-    def meteora_ask_live(self) -> None:
-        _, keys_ok = club.meteora_keys_state()
+    def meteora_ask_live(self, profile: str = "conservative") -> None:
+        _, keys_ok = club.meteora_keys_state(profile)
+        key_name = "METEORA_RWA_PRIVATE_KEY" if profile == "rwa" else "METEORA_PRIVATE_KEY"
         if not keys_ok:
             self.api.send(
-                "✘ Ключи Solana (METEORA_PRIVATE_KEY и METEORA_RPC_URL) не заполнены.\n\n"
+                f"✘ Ключи Solana ({key_name} и METEORA_RPC_URL) не заполнены.\n\n"
                 "Ключи вводятся только на сервере: команда moneyclub → Настройки → Ключи → Solana / Meteora LP.",
-                [[("« Meteora LP", "met:menu"), MENU_BTN]],
+                [[(f"« {profile}", f"met:w:{profile}"), MENU_BTN]],
             )
             return
         deps_ok, deps_msg = meteora_ctl.node_deps_ok()
         if not deps_ok:
             self.api.send(
                 f"✘ {deps_msg}\nЗапустите на сервере: moneyclub → Старт → Meteora LP (LIVE).",
-                [[("« Meteora LP", "met:menu"), MENU_BTN]],
+                [[(f"« {profile}", f"met:w:{profile}"), MENU_BTN]],
             )
             return
-        self.api.send("Проверяю баланс кошелька Solana и резерв SOL…")
-        pf_ok, pf = meteora_ctl.run_preflight()
+        self.api.send(f"Проверяю баланс кошелька ({meteora_ctl.profile_title(profile)}) и резерв SOL…")
+        pf_ok, pf = meteora_ctl.run_preflight(profile)
         if not pf_ok:
             self.api.send(
                 f"✘ Проверка не прошла: {pf.get('error', 'ошибка RPC')}",
-                [[("« Meteora LP", "met:menu"), MENU_BTN]],
+                [[(f"« {profile}", f"met:w:{profile}"), MENU_BTN]],
             )
             return
         total_usd = float(pf.get("totalUsd") or 0)
@@ -1095,41 +1198,58 @@ class Control:
         target_pools = int(pf.get("targetPools") or 1)
         _, tier_note = meteora_ctl.deposit_tier_info(total_usd)
         text = (
-            f"💰 Запустить РЕАЛЬНУЮ торговлю Meteora LP?\n\n"
+            f"💰 Запустить РЕАЛЬНУЮ торговлю {meteora_ctl.profile_title(profile)}?\n\n"
             f"Кошелёк: {pf.get('wallet')}\n"
             f"Баланс: {sol_bal:.4f} SOL + ${usdc_bal:.2f} USDC (~${total_usd:,.2f})\n"
             f"Резерв SOL: {'✔ хватает' if reserve_ok else '✘ МАЛО (нужно >= 0.12 SOL)'}\n"
             f"Пулы: до {target_pools} · {tier_note}\n\n"
-            f"Защита: только консервативные пулы (SOL-USDC, WBTC-SOL, JLP-SOL), "
-            f"стоп-лосс -8%/день, без свапов и без вывода средств."
+            f"Защита: безопасные бины (quoteCreatePosition), лимит 50% на пул, "
+            f"несбрасываемый стоп-лосс, без свапов и без вывода средств."
         )
         if not reserve_ok or total_usd < 15:
             self.api.send(text + "\n\n⚠ Пополните кошелёк перед стартом.",
-                          [[("« Meteora LP", "met:menu"), MENU_BTN]])
+                          [[(f"« {profile}", f"met:w:{profile}"), MENU_BTN]])
             return
-        self.api.send(text, [[("✅ Да, запустить LIVE", "met:live!"),
-                              ("Отмена", "met:menu")]])
+        self.api.send(text, [[("✅ Да, запустить LIVE", f"met:live!:{profile}"),
+                              ("Отмена", f"met:w:{profile}")]])
 
-    def meteora_start_live(self) -> None:
-        ok, msg = meteora_ctl.start_live()
-        self.meteora_menu(f"{'✅' if ok else '✘'} {msg}")
+    def meteora_start_live(self, profile: str = "conservative") -> None:
+        ok, msg = meteora_ctl.start_live(profile)
+        self.meteora_wallet_screen(profile, f"{'✅' if ok else '✘'} {msg}")
 
-    def meteora_stop(self) -> None:
-        ok, msg = meteora_ctl.stop_meteora(keep_autorun=False)
-        self.meteora_menu(f"{'⏸' if ok else '✘'} {msg}")
+    def meteora_stop(self, profile: str = "conservative") -> None:
+        ok, msg = meteora_ctl.stop_meteora(keep_autorun=False, profile=profile)
+        self.meteora_wallet_screen(profile, f"{'⏸' if ok else '✘'} {msg}")
 
-    def meteora_ask_close_all(self) -> None:
+    def meteora_ask_close_all(self, profile: str = "conservative") -> None:
+        import secrets
+        if not hasattr(self, "_met_close_tokens"):
+            self._met_close_tokens = {}
+        tok = secrets.token_hex(6)
+        self._met_close_tokens[tok] = (profile, time.time() + 60.0)
         self.api.send(
-            "🛑 Закрыть ВСЕ позиции на Meteora и остановить бота?\n\n"
+            f"🛑 Закрыть ВСЕ позиции ({meteora_ctl.profile_title(profile)}) и заблокировать входы?\n\n"
             "Бот выведет всю ликвидность, соберёт комиссии и вернёт возвратный залог "
-            "(~0.058 SOL за позицию) обратно на ваш кошелёк Solana.",
-            [[("✅ Да, закрыть всё", "met:close!"), ("Отмена", "met:menu")]],
+            "(~0.058 SOL за позицию) обратно на кошелёк Solana.\n"
+            "Подтверждение действует 60 секунд.",
+            [[("✅ Да, закрыть всё", f"met:close!:{tok}"), ("Отмена", f"met:w:{profile}")]],
         )
 
-    def meteora_close_all(self) -> None:
-        self.api.send("Закрываю позиции на Solana…")
-        ok, msg = meteora_ctl.run_close_all()
-        self.meteora_menu(f"{'✅' if ok else '✘'} {msg}")
+    def meteora_close_all(self, token_or_profile: str = "conservative") -> None:
+        tokens = getattr(self, "_met_close_tokens", {})
+        if token_or_profile in tokens:
+            profile, exp = tokens.pop(token_or_profile)
+            if time.time() > exp:
+                self.meteora_wallet_screen(profile, "⚠ Подтверждение устарело (>60 сек). Отменено.")
+                return
+        elif token_or_profile in meteora_ctl.PROFILES:
+            profile = token_or_profile
+        else:
+            self.meteora_menu("⚠ Подтверждение устарело. Отменено.")
+            return
+        self.api.send(f"Закрываю позиции ({meteora_ctl.profile_title(profile)}) на Solana…")
+        ok, msg = meteora_ctl.run_close_all(profile)
+        self.meteora_wallet_screen(profile, f"{'✅' if ok else '✘'} {msg}")
 
     def meteora_report_screen(self) -> None:
         self.api.send("📄 Отчёт Meteora LP (Solana) за период:", [
@@ -1253,6 +1373,33 @@ class Control:
             self.report(cmd[4:])
         elif cmd in ("/meteora", "met:menu"):
             self.meteora_menu()
+        elif cmd.startswith("met:w:"):
+            self.meteora_wallet_screen(cmd[6:])
+        elif cmd.startswith("met:hodl:"):
+            p = cmd[9:]
+            self.api.send(
+                meteora_ctl.build_hodl_report(p),
+                [[("🔄 Обновить", f"met:hodl:{p}"), (f"« {p}", f"met:w:{p}")], [MENU_BTN]],
+                html_text=True,
+            )
+        elif cmd == "met:apr":
+            self.api.send(
+                meteora_ctl.build_whitelist_apr_report(),
+                [[("🔄 Обновить", "met:apr"), ("« Meteora LP", "met:menu")], [MENU_BTN]],
+                html_text=True,
+            )
+        elif cmd.startswith("met:pause:"):
+            p = cmd[10:]
+            _ok, msg = meteora_ctl.set_pause_entries(True, profile=p)
+            self.meteora_wallet_screen(p, msg)
+        elif cmd.startswith("met:unpause:"):
+            p = cmd[12:]
+            _ok, msg = meteora_ctl.set_pause_entries(False, profile=p)
+            self.meteora_wallet_screen(p, msg)
+        elif cmd.startswith("met:rsl:"):
+            p = cmd[8:]
+            _ok, msg = meteora_ctl.reset_stoploss(p)
+            self.meteora_wallet_screen(p, msg)
         elif cmd == "met:paper":
             self.meteora_paper_screen()
         elif cmd.startswith("met:p:"):
@@ -1262,16 +1409,20 @@ class Control:
                 self.meteora_start_paper(args[0])
             else:
                 self.meteora_paper_screen()
-        elif cmd == "met:ask_live":
-            self.meteora_ask_live()
-        elif cmd == "met:live!":
-            self.meteora_start_live()
+        elif cmd == "met:ask_live" or cmd.startswith("met:ask_live:"):
+            p = cmd.split(":", 2)[2] if cmd.count(":") >= 2 else "conservative"
+            self.meteora_ask_live(p)
+        elif cmd == "met:live!" or cmd.startswith("met:live!:"):
+            p = cmd.split(":", 2)[2] if cmd.count(":") >= 2 else "conservative"
+            self.meteora_start_live(p)
         elif cmd == "met:stop":
-            self.meteora_stop()
-        elif cmd == "met:ask_close":
-            self.meteora_ask_close_all()
-        elif cmd == "met:close!":
-            self.meteora_close_all()
+            self.meteora_stop("conservative")
+        elif cmd == "met:ask_close" or cmd.startswith("met:ask_close:"):
+            p = cmd.split(":", 2)[2] if cmd.count(":") >= 2 else "conservative"
+            self.meteora_ask_close_all(p)
+        elif cmd == "met:close!" or cmd.startswith("met:close!:"):
+            tok = cmd.split(":", 2)[2] if cmd.count(":") >= 2 else "conservative"
+            self.meteora_close_all(tok)
         elif cmd == "met:report":
             self.meteora_report_screen()
         elif cmd.startswith("met:rep:"):
@@ -1280,22 +1431,46 @@ class Control:
             self.meteora_send_csv()
         elif cmd == "met:help":
             self.meteora_help()
-        elif cmd == "met:cfg":
-            self.meteora_config_screen()
+        elif cmd == "met:cfg" or cmd.startswith("met:cfg:"):
+            p = cmd.split(":", 2)[2] if cmd.count(":") >= 2 else "conservative"
+            self.meteora_config_screen(profile=p)
         elif cmd.startswith("met:tog:"):
-            _ok, msg = meteora_ctl.toggle_pool(cmd[8:])
-            self.meteora_config_screen(msg)
+            rest = cmd[8:]
+            if ":" in rest:
+                p, pair = rest.split(":", 1)
+            else:
+                p, pair = "conservative", rest
+            _ok, msg = meteora_ctl.toggle_pool(pair, profile=p)
+            self.meteora_config_screen(msg, profile=p)
         elif cmd.startswith("met:mode:"):
-            _ok, msg = meteora_ctl.set_allocation_mode(cmd[9:])
-            self.meteora_config_screen(msg)
+            rest = cmd[9:]
+            if ":" in rest:
+                p, m = rest.split(":", 1)
+            else:
+                p, m = "conservative", rest
+            _ok, msg = meteora_ctl.set_allocation_mode(m, profile=p)
+            self.meteora_config_screen(msg, profile=p)
         elif cmd.startswith("met:minf:"):
+            rest = cmd[9:]
+            if ":" in rest:
+                p, val = rest.split(":", 1)
+            else:
+                p, val = "conservative", rest
             try:
-                _ok, msg = meteora_ctl.set_min_fee_tvl(float(cmd[9:]))
+                _ok, msg = meteora_ctl.set_min_fee_tvl(float(val), profile=p)
             except ValueError:
                 msg = "Некорректное значение порога."
-            self.meteora_config_screen(msg)
+            self.meteora_config_screen(msg, profile=p)
+        elif cmd.startswith("met:tvl:"):
+            rest = cmd[8:]
+            p, val = rest.split(":", 1)
+            try:
+                _ok, msg = meteora_ctl.set_min_tvl(int(val), profile=p)
+            except ValueError:
+                msg = "Некорректное значение TVL."
+            self.meteora_config_screen(msg, profile=p)
         elif kind == "text":
-            self.menu()                  # любое другое сообщение — меню
+            self.menu()                  # любое другое сообщение (в т.ч. «🌊 Меню») — меню
 
 
 # ------------------------------------------------------------- запуск
@@ -1337,6 +1512,7 @@ def listen() -> int:
     ctl = Control(api)
     try:
         api.set_commands()
+        api.send_persistent_menu_button()
     except Exception as e:
         log(f"set commands: {e!r}")
     try:

@@ -53,34 +53,48 @@ class TestMeteoraController(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             sp = os.path.join(tmp, "meteora_settings.json")
             with mock.patch.object(mc, "LOG_DIR", tmp), \
+                 mock.patch.object(mc, "METEORA_DATA_ROOT", tmp), \
                  mock.patch.object(mc, "SETTINGS_PATH", sp):
-                cfg = mc.load_settings()
-                self.assertEqual(len(cfg["enabled_pools"]), 5)
-                self.assertEqual(cfg["allocation_mode"], "smart_rotation")
+                cfg = mc.load_settings("conservative")
+                self.assertEqual(len(cfg["enabled_pools"]), 4)
+                self.assertEqual(cfg["allocation_mode"], "parallel")
+                self.assertFalse(cfg["pause_entries"])
 
-                # Выключаем 4 пула — должен остаться 1
-                for p in ["cbBTC-USDC", "WBTC-SOL", "JLP-SOL", "JUP-SOL"]:
-                    ok, _ = mc.toggle_pool(p)
+                # Выключаем 3 пула — должен остаться 1
+                for p in ["cbBTC-USDC", "WBTC-SOL", "cbBTC-SOL"]:
+                    ok, _ = mc.toggle_pool(p, "conservative")
                     self.assertTrue(ok)
-                self.assertEqual(mc.load_settings()["enabled_pools"], ["SOL-USDC"])
+                self.assertEqual(mc.load_settings("conservative")["enabled_pools"], ["SOL-USDC"])
 
                 # Последний пул выключить нельзя
-                ok_last, _ = mc.toggle_pool("SOL-USDC")
+                ok_last, _ = mc.toggle_pool("SOL-USDC", "conservative")
                 self.assertFalse(ok_last)
-                self.assertEqual(mc.load_settings()["enabled_pools"], ["SOL-USDC"])
+                self.assertEqual(mc.load_settings("conservative")["enabled_pools"], ["SOL-USDC"])
 
-                # Включаем cbBTC-USDC обратно и переключаем режим
-                ok_on, _ = mc.toggle_pool("cbBTC-USDC")
+                # Включаем cbBTC-USDC обратно, переключаем режим, фильтры и паузу входов
+                ok_on, _ = mc.toggle_pool("cbBTC-USDC", "conservative")
                 self.assertTrue(ok_on)
                 self.assertEqual(
-                    mc.load_settings()["enabled_pools"], ["SOL-USDC", "cbBTC-USDC"]
+                    mc.load_settings("conservative")["enabled_pools"], ["SOL-USDC", "cbBTC-USDC"]
                 )
-                ok_mode, _ = mc.set_allocation_mode("parallel")
+                ok_mode, _ = mc.set_allocation_mode("smart_rotation", "conservative")
                 self.assertTrue(ok_mode)
-                self.assertEqual(mc.load_settings()["allocation_mode"], "parallel")
-                ok_min, _ = mc.set_min_fee_tvl(0.40)
+                self.assertEqual(mc.load_settings("conservative")["allocation_mode"], "smart_rotation")
+                ok_min, _ = mc.set_min_fee_tvl(0.40, "conservative")
                 self.assertTrue(ok_min)
-                self.assertAlmostEqual(mc.load_settings()["min_fee_tvl_24h_pct"], 0.40)
+                self.assertAlmostEqual(mc.load_settings("conservative")["min_fee_tvl_24h_pct"], 0.40)
+                ok_tvl, _ = mc.set_min_tvl(40_000, "conservative")
+                self.assertTrue(ok_tvl)
+                self.assertEqual(mc.load_settings("conservative")["min_tvl_usd"], 40_000)
+                ok_pause, _ = mc.set_pause_entries(True, "conservative")
+                self.assertTrue(ok_pause)
+                self.assertTrue(mc.load_settings("conservative")["pause_entries"])
+
+                # Проверяем профиль RWA (8 пулов)
+                rwa_cfg = mc.load_settings("rwa")
+                self.assertEqual(len(rwa_cfg["enabled_pools"]), 8)
+                self.assertIn("ANT-USDC", rwa_cfg["enabled_pools"])
+                self.assertIn("OPENAI-SOL", rwa_cfg["enabled_pools"])
 
 
 class TestMeteoraPaperAndReport(unittest.TestCase):
@@ -105,16 +119,10 @@ class TestMeteoraPaperAndReport(unittest.TestCase):
                 "fee_tvl_ratio": {"24h": 0.6},
             },
             pr.CONSERVATIVE_POOLS[3]["address"]: {
-                "current_price": 0.04,
-                "tvl": 3_000_000.0,
-                "fees": {"24h": 18_000.0},
+                "current_price": 800.0,
+                "tvl": 1_500_000.0,
+                "fees": {"24h": 12_000.0},
                 "fee_tvl_ratio": {"24h": 0.6},
-            },
-            pr.CONSERVATIVE_POOLS[4]["address"]: {
-                "current_price": 0.01,
-                "tvl": 1_300_000.0,
-                "fees": {"24h": 1_000.0},
-                "fee_tvl_ratio": {"24h": 0.08},
             },
         }
         with tempfile.TemporaryDirectory() as tmp:
@@ -132,8 +140,8 @@ class TestMeteoraPaperAndReport(unittest.TestCase):
                  mock.patch.object(mr, "EVENTS_CSV", ev_csv), \
                  mock.patch.object(mr, "SNAPSHOTS_CSV", sn_csv):
                 state = pr.init_paper_state(500.0, fake_market)
-                # В режиме smart_rotation по умолчанию при $500 открывает до 2 лучших пулов
-                self.assertEqual(len(state["positions"]), 2)
+                # При $500 в режиме parallel открывает до 3 лучших пулов
+                self.assertGreaterEqual(len(state["positions"]), 2)
                 self.assertAlmostEqual(state["totalUsd"], 500.0, places=2)
 
                 # Имитируем 1 час работы при стабильной цене

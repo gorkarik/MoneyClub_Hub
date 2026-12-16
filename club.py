@@ -895,12 +895,12 @@ VENUE_KEYS = {
                 "LIGHTER_CORE_API_PRIVATE_KEY"],
     "ondo": ["ONDO_API_KEY_ID", "ONDO_API_SECRET"],
 }
-METEORA_KEYS = ["METEORA_PRIVATE_KEY", "METEORA_RPC_URL"]
+METEORA_KEYS = ["METEORA_PRIVATE_KEY", "METEORA_RWA_PRIVATE_KEY", "METEORA_RPC_URL"]
 ENV_KEYS = COMMON_KEYS + VENUE_KEYS["lighter-rh"] + VENUE_KEYS["ondo"]
 ALL_ENV_KEYS = ENV_KEYS + METEORA_KEYS
 SECRET_KEYS = {"HL_PRIVATE_KEY", "LIGHTER_API_PRIVATE_KEY",
                "LIGHTER_CORE_API_PRIVATE_KEY", "ONDO_API_SECRET",
-               "METEORA_PRIVATE_KEY"}
+               "METEORA_PRIVATE_KEY", "METEORA_RWA_PRIVATE_KEY"}
 
 KEY_INFO = {
     "HL_PRIVATE_KEY": (
@@ -942,13 +942,17 @@ KEY_INFO = {
         "Показывается один раз при создании ключа. Начинается с "
         "ondoApiSecret_. Права ключа: торговля и чтение."),
     "METEORA_PRIVATE_KEY": (
-        "Приватный ключ ОТДЕЛЬНОГО кошелька Solana (для Meteora LP)",
+        "Приватный ключ кошелька Solana — 🛡 Консервативный (BTC/SOL/USDC)",
         "Phantom → Настройки → Экспорт приватного ключа (Base58, ~88 символов). "
         "Используйте отдельный кошелёк только под бота. Бот НЕ умеет выводить "
         "деньги и НЕ делает обмены (свапы)."),
+    "METEORA_RWA_PRIVATE_KEY": (
+        "Приватный ключ 2-го кошелька Solana — 🚀 RWA (Акции/Золото, опционально)",
+        "Необязательно: отдельный кошелёк Phantom для RWA-пулов (ANT, OPENAI, NVDA, GLDx и др.). "
+        "Оставьте пустым, если нужен только Консервативный профиль."),
     "METEORA_RPC_URL": (
         "RPC URL сети Solana (рекомендуем бесплатный Helius)",
-        "Зарегистрируйтесь на helius.dev (бесплатно 1 млн запросов/мес) → "
+        "Зарегистрируйтесь на helius.dev (вход по Email / Google / GitHub, НЕ кошельком) → "
         "раздел RPC → скопируйте верхнее поле «RPC URL» (начинается с https://)."),
 }
 
@@ -1054,15 +1058,15 @@ def validate_key(name: str, raw: str):
                 f"Обычно ключ Lighter — 80 символов, а у вас {len(body)}. "
                 f"Проверьте, что это Private Key, а не Public Key.")
         return v, None, warn
-    if name == "METEORA_PRIVATE_KEY":
+    if name in ("METEORA_PRIVATE_KEY", "METEORA_RWA_PRIVATE_KEY"):
         return meteora_ctl.validate_solana_key(raw)
     if name == "METEORA_RPC_URL":
         return meteora_ctl.validate_rpc_url(raw)
     return v, None, None
 
 
-def meteora_keys_state():
-    """({имя: (заполнен, корректен)}, all_ok) для ключей Meteora LP (Solana)."""
+def meteora_keys_state(profile: str = "conservative"):
+    """({имя: (заполнен, корректен)}, ready_ok) для ключей Meteora LP (Solana)."""
     env = read_env()
     state = {}
     for k in METEORA_KEYS:
@@ -1072,7 +1076,9 @@ def meteora_keys_state():
             continue
         _, err, _ = validate_key(k, v)
         state[k] = (True, err is None)
-    return state, all(ok for _, ok in state.values())
+    key_name = "METEORA_RWA_PRIVATE_KEY" if profile == "rwa" else "METEORA_PRIVATE_KEY"
+    ready = bool(state[key_name][1] and state["METEORA_RPC_URL"][1])
+    return state, ready
 
 
 def keys_state(venue: str = None):
@@ -1903,18 +1909,27 @@ def start_meteora_paper() -> None:
         pause()
 
 
-def start_meteora_live() -> None:
+def start_meteora_live(profile: str = "conservative") -> None:
+    if meteora_ctl.has_profile_key("rwa"):
+        header("Старт · Meteora LP (Solana) · выбор кошелька")
+        p_choice = menu([
+            ("1", "🛡 Консервативный (SOL-USDC, cbBTC-USDC, WBTC-SOL, cbBTC-SOL)"),
+            ("2", "🚀 RWA (Акции/Золото: ANT, OPENAI, MU, SPCX, NVDA, GLDx)"),
+        ])
+        if p_choice == "0":
+            return
+        profile = "rwa" if p_choice == "2" else "conservative"
     while True:
-        header("Старт · Meteora LP (Solana) · реальная торговля")
+        header(f"Старт · Meteora LP ({meteora_ctl.profile_title(profile)}) · реальная торговля")
         deps_ok, deps_msg = meteora_ctl.node_deps_ok()
-        kstate, keys_ok = meteora_keys_state()
+        kstate, keys_ok = meteora_keys_state(profile)
         console.print("  Проверка перед стартом Meteora LP:\n")
         console.print(f"   {'[green]✔[/green]' if keys_ok else '[red]✘[/red]'} "
                       + ("Ключ Solana и RPC настроены" if keys_ok
-                         else "Не заполнены: " + ", ".join(k for k, (_, ok) in kstate.items() if not ok)))
+                         else "Не заполнены ключи Solana / RPC"))
         console.print(f"   {'[green]✔[/green]' if deps_ok else '[red]✘[/red]'} "
                       + ("Модуль Meteora готов" if deps_ok else deps_msg))
-        console.print(f"   [green]✔[/green] Настройки: {meteora_ctl.settings_short_summary()}")
+        console.print(f"   [green]✔[/green] Настройки: {meteora_ctl.settings_short_summary(profile)}")
         console.print("   [green]✔[/green] Защита: бот НЕ умеет выводить деньги и НЕ делает обмены (свапы)\n")
 
         if not deps_ok:
@@ -1930,7 +1945,7 @@ def start_meteora_live() -> None:
             return
 
         with console.status("  Проверяю баланс кошелька, резерв SOL и сеть Solana…"):
-            pf_ok, pf = meteora_ctl.run_preflight()
+            pf_ok, pf = meteora_ctl.run_preflight(profile)
         if not pf_ok:
             console.print(f"  [red]✘ Проверка не прошла: {pf.get('error', 'ошибка RPC/ключа')}[/red]")
             pause()
@@ -1950,7 +1965,7 @@ def start_meteora_live() -> None:
                       f"(нужно ≥ {min_res:.2f} SOL на возвратный залог ~{pf.get('positionRentSol', 0.058)} SOL/пул и газ)")
         console.print(f"  Пулы:      до {target_pools} · {tier_note}")
         console.print("  [dim]Риски: при резком движении цены возможны временные потери (IL); "
-                      "включён дневной стоп-лосс -8%.[/dim]\n")
+                      "включён несбрасываемый стоп-лосс.[/dim]\n")
 
         if not reserve_ok:
             console.print("  [yellow]Пополните кошелёк на ≥ 0.12 SOL и повторите старт.[/yellow]")
@@ -1961,8 +1976,8 @@ def start_meteora_live() -> None:
             pause()
             return
 
-        if confirm("Запустить реальную торговлю Meteora LP?"):
-            ok, msg = meteora_ctl.start_live()
+        if confirm(f"Запустить реальную торговлю Meteora LP ({meteora_ctl.profile_title(profile)})?"):
+            ok, msg = meteora_ctl.start_live(profile)
             console.print(f"  {'[green]✔[/green]' if ok else '[red]✘[/red]'} {msg}")
             if ok and confirm("Открыть дашборд Meteora LP? (выйти — клавиша Q)"):
                 open_meteora_dashboard()
@@ -4162,10 +4177,28 @@ def telegram_connect() -> None:
     while True:
         header("Настройки · Telegram · подключение")
         console.print(f"  ✔ Бот найден: [bold]@{name}[/bold]\n")
-        console.print(f"  3. Откройте @{name} в Telegram и нажмите [bold]Start"
-                      f"[/bold] (или напишите ему\n     любое сообщение). "
-                      f"Потом вернитесь сюда.\n")
-        if not confirm("Нажали Start?"):
+        console.print("  [bold]Для безопасности бот принимает команды ТОЛЬКО по вашему Telegram ID в личном чате.[/bold]")
+        console.print(f"  3. Способ А (авто): откройте @{name} в Telegram и нажмите [bold]Start[/bold].")
+        console.print("     Способ Б (вручную): узнайте свой числовой Telegram ID у [bold]@userinfobot[/bold] "
+                      "или [bold]@getmyid_bot[/bold] (отправьте им /start и скопируйте число [dim]Id[/dim]).\n")
+        manual_id = ask("  Введите ваш Telegram ID (или просто Enter — чтобы определить автоматически)").strip()
+        if manual_id:
+            if not manual_id.isdigit():
+                console.print("  [red]✘ Telegram ID должен состоять только из цифр (например 123456789).[/red]")
+                pause()
+                continue
+            chat_id = int(manual_id)
+            write_env({"TELEGRAM_BOT_TOKEN": raw, "TELEGRAM_CHAT_ID": str(chat_id)})
+            r = tg_call(raw, "sendMessage", {
+                "chat_id": chat_id,
+                "text": "✅ MoneyClub Hub подключён.\nУправление ботом — /menu или кнопка «🌊 Меню» внизу экрана."})
+            console.print("\n  [green]✔ Подключено по Telegram ID.[/green] Проверьте Telegram." if r.get("ok") else
+                          f"\n  [yellow]Сохранено, но тест не отправился (сначала нажмите Start у @{name}): "
+                          f"{r.get('description')}[/yellow]")
+            tg_listener(restart=True)
+            pause()
+            return
+        if not confirm(f"Нажали Start у @{name}?"):
             return
         tg_listener_stop()
         with console.status("  Ищу ваш чат…"):
@@ -4391,84 +4424,100 @@ def previous_session_ok() -> bool:
     return True
 
 
-def meteora_pools_menu() -> None:
-    """Выбор консервативных пулов галочками (минимум 1)."""
+def meteora_pools_menu(profile: str = "conservative") -> None:
+    """Выбор пулов галочками (минимум 1)."""
+    catalog = meteora_ctl.PROFILE_CATALOG[profile]
     while True:
-        cfg = meteora_ctl.load_settings()
+        cfg = meteora_ctl.load_settings(profile)
         enabled = set(cfg["enabled_pools"])
-        header("Настройки · Meteora LP · Пулы")
-        console.print("  Отметьте галочками, в каких консервативных пулах разрешено работать боту.")
+        header(f"Настройки · Meteora LP · Пулы ({meteora_ctl.profile_title(profile)})")
+        console.print("  Отметьте галочками, в каких пулах разрешено работать боту.")
         console.print("  [dim]Нажмите номер пула, чтобы включить или выключить его. "
                       "Минимум 1 пул должен оставаться включённым.[/dim]\n")
-        for idx, (pair, desc) in enumerate(meteora_ctl.CONSERVATIVE_POOL_CATALOG, 1):
+        for idx, (pair, desc) in enumerate(catalog, 1):
             mark = "[green][x][/green]" if pair in enabled else "[dim][ ][/dim]"
             console.print(f"  {idx}  {mark} {desc}")
         console.print("\n  0  Назад\n", markup=False)
         a = ask()
         if a == "0":
             return
-        if a.isdigit() and 1 <= int(a) <= len(meteora_ctl.CONSERVATIVE_POOL_CATALOG):
-            pair = meteora_ctl.CONSERVATIVE_POOL_CATALOG[int(a) - 1][0]
-            ok, msg = meteora_ctl.toggle_pool(pair)
+        if a.isdigit() and 1 <= int(a) <= len(catalog):
+            pair = catalog[int(a) - 1][0]
+            ok, msg = meteora_ctl.toggle_pool(pair, profile=profile)
             flash(f"[green]✔ {msg}[/green]" if ok else f"[yellow]! {msg}[/yellow]")
 
 
-def meteora_settings_menu() -> None:
-    """Настройки Meteora LP (Solana): выбор пулов и Умный перелив."""
+def meteora_settings_menu(profile: str = "conservative") -> None:
+    """Настройки Meteora LP (Solana): выбор профиля (Консервативный / RWA), пулы, фильтры."""
     while True:
-        cfg = meteora_ctl.load_settings()
+        cfg = meteora_ctl.load_settings(profile)
         mode_lbl = (
-            "Умный перелив в лучший (по умолчанию)"
+            "Умный перелив в лучший"
             if cfg["allocation_mode"] == "smart_rotation"
             else "Держать параллельно"
         )
-        header("Настройки · Meteora LP (Solana)")
-        console.print(f"  Выбранные пулы: [bold]{', '.join(cfg['enabled_pools'])}[/bold]")
+        other_p = "rwa" if profile == "conservative" else "conservative"
+        header(f"Настройки · Meteora LP · {meteora_ctl.profile_title(profile)}")
+        console.print(f"  Выбранные пулы: [bold]{', '.join(cfg['enabled_pools']) or 'нет'}[/bold]")
         console.print(f"  Режим:          [bold]{mode_lbl}[/bold]")
-        console.print(f"  Порог сна пула: [bold]{cfg['min_fee_tvl_24h_pct']:.2f}%/день[/bold]\n")
-        console.print("  [dim]Изменения сохраняются в logs/meteora_settings.json и "
-                      "подхватываются ботом автоматически.[/dim]\n")
+        console.print(f"  Порог Fee/TVL:  [bold]≥{cfg['min_fee_tvl_24h_pct']:.2f}%/день[/bold] · "
+                      f"TVL: [bold]≥${cfg['min_tvl_usd']:,}[/bold]")
+        console.print(f"  Пауза входов:   [bold]{'ДА (мониторинг работает)' if cfg.get('pause_entries') else 'нет'}[/bold]\n")
         choice = menu([
             ("1", f"Пулы (галочки) — выбрано {len(cfg['enabled_pools'])} из "
-                  f"{len(meteora_ctl.ALL_CONSERVATIVE_PAIRS)}"),
+                  f"{len(meteora_ctl.all_pairs(profile))}"),
             ("2", f"Режим распределения — сейчас: {mode_lbl}"),
-            ("3", f"Порог «спящего» пула — сейчас: {cfg['min_fee_tvl_24h_pct']:.2f}%/день"),
+            ("3", f"Порог Fee/TVL — сейчас: ≥{cfg['min_fee_tvl_24h_pct']:.2f}%/день"),
+            ("4", f"Порог TVL пула — сейчас: ≥${cfg['min_tvl_usd']:,}"),
+            ("5", "Разрешить новые входы" if cfg.get("pause_entries") else "Пауза новых входов (оставить мониторинг)"),
+            ("6", f"Переключить профиль → {meteora_ctl.profile_title(other_p)}"),
         ])
         if choice == "0":
             return
         if choice == "1":
-            meteora_pools_menu()
+            meteora_pools_menu(profile)
         elif choice == "2":
             header("Настройки · Meteora LP · Режим распределения")
-            console.print("  [bold]1  Умный перелив в лучший (рекомендуется)[/bold]\n"
-                          "     Бот держит деньги в самом доходном из выбранных пулов.\n"
-                          "     При ребалансе или раз в сутки (если другой выбранный пул даёт\n"
-                          "     в 2+ раза больше) — сам переливает туда без свапов.\n")
-            console.print("  [bold]2  Держать параллельно[/bold]\n"
-                          "     Бот делит капитал между выбранными пулами (до 1–3 сразу),\n"
-                          "     но пропускает «спящие» пулы ниже порога доходности.\n")
+            console.print("  [bold]1  Умный перелив[/bold] — если другой пул платит в 2× больше, бот переносит туда деньги (без свапов).\n")
+            console.print("  [bold]2  Параллельно[/bold] — бот держит сразу несколько пулов (лимит 50% на пул), диверсификация.\n")
             console.print("  0  Назад\n", markup=False)
             m = ask()
             if m == "1":
-                _, msg = meteora_ctl.set_allocation_mode("smart_rotation")
+                _, msg = meteora_ctl.set_allocation_mode("smart_rotation", profile=profile)
                 flash(f"[green]✔ {msg}[/green]")
             elif m == "2":
-                _, msg = meteora_ctl.set_allocation_mode("parallel")
+                _, msg = meteora_ctl.set_allocation_mode("parallel", profile=profile)
                 flash(f"[green]✔ {msg}[/green]")
         elif choice == "3":
-            header("Настройки · Meteora LP · Порог «спящего» пула")
-            console.print("  Если у пула суточная доходность Fee/TVL ниже этого порога,\n"
-                          "  бот не будет открывать в нём дополнительную позицию.\n")
+            header("Настройки · Meteora LP · Порог Fee/TVL")
+            console.print("  Минимальный доход пула в день: меньше = заходит чаще, больше = ждёт только самые жирные пулы.\n")
             c = menu([
-                ("1", "0.10%/день — мягкий (заходит почти во все выбранные)"),
-                ("2", "0.25%/день — баланс (по умолчанию)"),
-                ("3", "0.40%/день — строгий (только самые активные пулы)"),
-                ("4", "0.60%/день — очень строгий"),
+                ("1", "0.05%/день — мягкий (заходит чаще)"),
+                ("2", "0.15%/день — баланс (по умолчанию для Консервативного)"),
+                ("3", "0.25%/день — строгий (по умолчанию для RWA)"),
+                ("4", "0.40%/день — только самые активные пулы"),
             ])
-            vals = {"1": 0.10, "2": 0.25, "3": 0.40, "4": 0.60}
+            vals = {"1": 0.05, "2": 0.15, "3": 0.25, "4": 0.40}
             if c in vals:
-                _, msg = meteora_ctl.set_min_fee_tvl(vals[c])
+                _, msg = meteora_ctl.set_min_fee_tvl(vals[c], profile=profile)
                 flash(f"[green]✔ {msg}[/green]")
+        elif choice == "4":
+            header("Настройки · Meteora LP · Порог TVL")
+            console.print("  Минимальный размер пула: выше TVL = крупнее и спокойнее пул.\n")
+            c = menu([
+                ("1", "$25 000"),
+                ("2", "$40 000 (рекомендуется для RWA)"),
+                ("3", "$80 000 (рекомендуется для Консервативного)"),
+            ])
+            vals = {"1": 25_000, "2": 40_000, "3": 80_000}
+            if c in vals:
+                _, msg = meteora_ctl.set_min_tvl(vals[c], profile=profile)
+                flash(f"[green]✔ {msg}[/green]")
+        elif choice == "5":
+            _, msg = meteora_ctl.set_pause_entries(not cfg.get("pause_entries"), profile=profile)
+            flash(f"[green]✔ {msg}[/green]")
+        elif choice == "6":
+            profile = other_p
 
 
 def keys_menu() -> None:

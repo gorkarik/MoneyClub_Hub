@@ -67,18 +67,11 @@ CONSERVATIVE_POOLS = [
         "range_pct": 0.030,
     },
     {
-        "address": "8e8EiakqpXzeJoZ1h5ZrTSN6SsXXukP2JN2E9N6cFwKm",
-        "pair": "JLP-SOL",
-        "label": "JLP-SOL (binStep=50, 0.1% fee)",
+        "address": "HDhWhQCBrSh9xNWmNtsTi86eWj3yCoEiaRodjgNydo1b",
+        "pair": "cbBTC-SOL",
+        "label": "cbBTC-SOL (binStep=2, 0.03% fee)",
         "quote": "SOL",
-        "range_pct": 0.045,
-    },
-    {
-        "address": "C8Gr6AUuq9hEdSYJzoEpNcdjpojPZwqG5MtQbeouNNwg",
-        "pair": "JUP-SOL",
-        "label": "JUP-SOL (binStep=80, 0.15% fee)",
-        "quote": "SOL",
-        "range_pct": 0.055,
+        "range_pct": 0.015,
     },
 ]
 

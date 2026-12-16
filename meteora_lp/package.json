@@ -1,11 +1,10 @@
 {
-  "name": "moneyclub-meteora-lp",
-  "version": "1.0.0",
+  "name": "meteora-dual-bot",
+  "version": "2.3.1",
   "private": true,
-  "description": "Conservative Solana Meteora DLMM LP module for MoneyClub v3 (zero swaps, zero transfers)",
+  "description": "Dual-wallet Meteora DLMM LP bot (Conservative + RWA) with zero swaps and zero transfers",
   "scripts": {
     "bot": "tsx src/bot.ts",
-    "status": "tsx src/status.ts",
     "close-all": "tsx src/close-all.ts",
     "preflight": "tsx src/preflight.ts",
     "typecheck": "tsc --noEmit"

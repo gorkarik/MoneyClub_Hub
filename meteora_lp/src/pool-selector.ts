@@ -1,27 +1,61 @@
 import DLMM from "@meteora-ag/dlmm";
 import { Connection, PublicKey } from "@solana/web3.js";
-import { ALLOWED_POOLS, BotConfig, PoolMeta, UserMeteoraSettings } from "./config";
+import {
+  BotConfig,
+  PoolMeta,
+  UserMeteoraSettings,
+  getProfilePools,
+  sleep,
+} from "./config";
+
+export interface PoolMetrics {
+  tvlUsd: number;
+  feeTvl1hPct: number;
+  feeTvl4hPct: number;
+  feeTvl24hPct: number;
+  freshDailyPct: number;
+  effectiveDailyPct: number;
+  flowDecayed: boolean;
+  blacklisted: boolean;
+}
 
 export interface PoolCandidate {
   address: string;
   meta: PoolMeta;
   tvlUsd: number;
   feeTvl24hPct: number;
+  freshDailyPct: number;
+  effectiveDailyPct: number;
 }
 
-export async function fetchPoolMetrics(
-  addr: string
-): Promise<{ tvlUsd: number; feeTvl24hPct: number; blacklisted: boolean } | null> {
+export async function fetchPoolMetrics(addr: string): Promise<PoolMetrics | null> {
   try {
     const res = await fetch(`https://dlmm.datapi.meteora.ag/pools/${addr}`, {
-      headers: { "User-Agent": "MoneyClub-MeteoraLP/1.1" },
+      headers: { "User-Agent": "MeteoraDualBot/2.2" },
       signal: AbortSignal.timeout(8000),
     });
     if (!res.ok) return null;
     const data = (await res.json()) as any;
+    const ftr = data.fee_tvl_ratio || {};
+    const feeTvl1hPct = Number(ftr["1h"] || 0);
+    const feeTvl4hPct = Number(ftr["4h"] || 0);
+    const feeTvl24hPct = Number(ftr["24h"] || 0);
+    const dailyFrom1h = feeTvl1hPct * 24;
+    const dailyFrom4h = feeTvl4hPct * 6;
+    const freshDailyPct = Math.max(dailyFrom1h, dailyFrom4h);
+    const flowDecayed = feeTvl24hPct > 0.05 && freshDailyPct < feeTvl24hPct * 0.25;
+    const effectiveDailyPct = flowDecayed
+      ? freshDailyPct
+      : Math.min(feeTvl24hPct, freshDailyPct * 1.5);
+
     return {
       tvlUsd: Number(data.tvl || 0),
-      feeTvl24hPct: Number((data.fee_tvl_ratio || {})["24h"] || 0),
+      feeTvl1hPct,
+      feeTvl4hPct,
+      feeTvl24hPct,
+      freshDailyPct,
+      effectiveDailyPct,
+      flowDecayed,
       blacklisted: Boolean(data.is_blacklisted),
     };
   } catch {
@@ -30,9 +64,9 @@ export async function fetchPoolMetrics(
 }
 
 /**
- * Selects the best user-enabled conservative Meteora DLMM pool that can be entered
+ * Selects the best user-enabled Meteora DLMM pool for the profile that can be entered
  * WITHOUT ANY TOKEN SWAP using the asset currently available on the wallet.
- * Respects user pool checkboxes (settings.enabled_pools) and sleeping-pool threshold.
+ * Ranks by effectiveDailyPct (1h/4h/24h persistence) and filters by settings.min_tvl_usd.
  */
 export async function pickBestWhitelistedPool(
   connection: Connection,
@@ -41,16 +75,16 @@ export async function pickBestWhitelistedPool(
   availableAsset: "SOL_AND_USDC" | "USDC_ONLY" | "SOL_ONLY",
   excludePools: Set<string> = new Set()
 ): Promise<{ address: PublicKey; meta: PoolMeta; reason: string; feeTvl24hPct: number } | null> {
+  const allowedPools = getProfilePools(cfg.profile);
   const enabledSet = new Set(settings.enabled_pools);
 
   const openPairs = new Set<string>();
   for (const ex of excludePools) {
-    const m = ALLOWED_POOLS[ex];
+    const m = allowedPools[ex];
     if (m) openPairs.add(m.pairKey);
   }
 
-  // If user selected only 1 pair, allow re-entering/adding to it only if not already excluded
-  const eligible = Object.entries(ALLOWED_POOLS).filter(([addr, meta]) => {
+  const eligible = Object.entries(allowedPools).filter(([addr, meta]) => {
     if (!enabledSet.has(meta.pairKey)) return false;
     if (excludePools.has(addr)) return false;
     if (openPairs.has(meta.pairKey)) return false;
@@ -68,34 +102,43 @@ export async function pickBestWhitelistedPool(
   const scored: PoolCandidate[] = [];
   for (const [addr, meta] of eligible) {
     const m = await fetchPoolMetrics(addr);
+    await sleep(150);
     if (!m || m.blacklisted) continue;
-    if (m.tvlUsd < 80_000) continue;
-    scored.push({ address: addr, meta, tvlUsd: m.tvlUsd, feeTvl24hPct: m.feeTvl24hPct });
+    if (m.tvlUsd < settings.min_tvl_usd) continue;
+    scored.push({
+      address: addr,
+      meta,
+      tvlUsd: m.tvlUsd,
+      feeTvl24hPct: m.feeTvl24hPct,
+      freshDailyPct: m.freshDailyPct,
+      effectiveDailyPct: m.effectiveDailyPct,
+    });
   }
 
   if (scored.length === 0) return null;
 
-  scored.sort((a, b) => b.feeTvl24hPct - a.feeTvl24hPct);
+  scored.sort((a, b) => b.effectiveDailyPct - a.effectiveDailyPct);
 
-  // Sleeping-pool guard: if we already hold >= 1 open pool, skip sleepy pools below threshold
+  // Sleeping-pool guard: if >= 1 pool is already open, require min_fee_tvl_24h_pct on effectiveDailyPct
   const minThreshold =
     excludePools.size > 0 && settings.enabled_pools.length > 1
       ? settings.min_fee_tvl_24h_pct
       : 0.03;
 
-  const filtered = scored.filter((c) => c.feeTvl24hPct >= minThreshold);
+  const filtered = scored.filter((c) => c.effectiveDailyPct >= minThreshold);
   const candidates = filtered.length > 0 ? filtered : excludePools.size === 0 ? scored : [];
 
   for (const cand of candidates) {
     try {
+      await sleep(150);
       await DLMM.create(connection, new PublicKey(cand.address));
       return {
         address: new PublicKey(cand.address),
         meta: cand.meta,
-        feeTvl24hPct: cand.feeTvl24hPct,
-        reason: `${cand.meta.label} (${cand.feeTvl24hPct.toFixed(2)}%/день, TVL $${(
-          cand.tvlUsd / 1e6
-        ).toFixed(2)}M)`,
+        feeTvl24hPct: cand.effectiveDailyPct,
+        reason: `${cand.meta.label} (${cand.feeTvl24hPct.toFixed(2)}%/24ч, сейчас ~${cand.freshDailyPct.toFixed(
+          2
+        )}%/д, TVL $${(cand.tvlUsd / 1e3).toFixed(0)}k)`,
       };
     } catch {
       continue;
@@ -109,6 +152,7 @@ export async function pickBestWhitelistedPool(
  * without swaps) yields >= rotation_ratio times more than the currently open pool.
  */
 export async function findBetterRotationTarget(
+  cfg: BotConfig,
   currentPoolAddr: string,
   settings: UserMeteoraSettings,
   openPoolAddrs: Set<string>,
@@ -123,18 +167,19 @@ export async function findBetterRotationTarget(
   if (settings.enabled_pools.length < 2) return null;
   if (dominantAssetAfterClose === "OTHER") return null;
 
+  const allowedPools = getProfilePools(cfg.profile);
   const curMetrics = await fetchPoolMetrics(currentPoolAddr);
   if (!curMetrics) return null;
 
   const enabledSet = new Set(settings.enabled_pools);
   const openPairs = new Set<string>();
   for (const addr of openPoolAddrs) {
-    const m = ALLOWED_POOLS[addr];
+    const m = allowedPools[addr];
     if (m) openPairs.add(m.pairKey);
   }
 
   let best: { addr: string; meta: PoolMeta; feePct: number } | null = null;
-  for (const [addr, meta] of Object.entries(ALLOWED_POOLS)) {
+  for (const [addr, meta] of Object.entries(allowedPools)) {
     if (!enabledSet.has(meta.pairKey)) continue;
     if (addr === currentPoolAddr || openPairs.has(meta.pairKey)) continue;
     const compatible =
@@ -144,20 +189,21 @@ export async function findBetterRotationTarget(
     if (!compatible) continue;
 
     const m = await fetchPoolMetrics(addr);
-    if (!m || m.blacklisted || m.tvlUsd < 80_000) continue;
-    if (!best || m.feeTvl24hPct > best.feePct) {
-      best = { addr, meta, feePct: m.feeTvl24hPct };
+    await sleep(150);
+    if (!m || m.blacklisted || m.tvlUsd < settings.min_tvl_usd) continue;
+    if (!best || m.effectiveDailyPct > best.feePct) {
+      best = { addr, meta, feePct: m.effectiveDailyPct };
     }
   }
 
   if (!best) return null;
-  const baseFee = Math.max(curMetrics.feeTvl24hPct, 0.05);
+  const baseFee = Math.max(curMetrics.effectiveDailyPct, 0.05);
   if (
     best.feePct >= settings.min_fee_tvl_24h_pct &&
     best.feePct >= baseFee * settings.rotation_ratio
   ) {
     return {
-      currentFeePct: curMetrics.feeTvl24hPct,
+      currentFeePct: curMetrics.effectiveDailyPct,
       targetAddr: best.addr,
       targetMeta: best.meta,
       targetFeePct: best.feePct,
